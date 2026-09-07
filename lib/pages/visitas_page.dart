@@ -3,21 +3,13 @@ import 'package:flutter/material.dart';
 import '../core/app_colors.dart';
 import '../models/visita_model.dart';
 import '../repositories/visita_repository.dart';
-import '../repositories/generic_repository.dart';
 import '../repositories/encuesta_repository.dart';
 import '../repositories/survey_pack_repository.dart';
-import '../atoms/app_button.dart';
-import '../atoms/app_text_field.dart';
 import 'encuesta_page.dart';
-import '../services/database_helper.dart';
 import '../services/sync_service.dart';
-import '../services/auth_service.dart';
-import '../services/connectivity_service.dart';
 import 'nueva_visita_page.dart';
 import 'detalle_visita_page.dart';
-import 'dart:convert';
-import '../atoms/sync_status_chip.dart';
-import '../organisms/connection_wrapper.dart';
+import '../organisms/customer_appointment_contact_sheet.dart';
 
 class VisitasPage extends StatefulWidget {
   const VisitasPage({super.key});
@@ -30,8 +22,6 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
   final VisitaRepository _visitaRepo = VisitaRepository();
   final EncuestaRepository _encuestaRepo = EncuestaRepository();
   final SurveyPackRepository _packRepo = SurveyPackRepository();
-  final DatabaseHelper _db = DatabaseHelper.instance;
-  final AuthService _authService = AuthService.instance;
   final TextEditingController _searchController = TextEditingController();
   late final TabController _tabController;
   StreamSubscription<bool>? _syncSub;
@@ -468,6 +458,36 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                   const SizedBox(width: 8),
                   _buildStatusBadge(visita),
                 ],
+              ),
+              const SizedBox(height: 10),
+              InkWell(
+                onTap: () => CustomerAppointmentContactSheet.show(context, visita),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF25D366).withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFF25D366).withValues(alpha: 0.3)),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.contact_phone_outlined, size: 15, color: Color(0xFF075E54)),
+                      const SizedBox(width: 6),
+                      const Text(
+                        'Ver Contacto • Ubicación • WhatsApp',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF075E54),
+                        ),
+                      ),
+                      const Spacer(),
+                      const Icon(Icons.chevron_right, size: 16, color: Color(0xFF075E54)),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),

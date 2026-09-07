@@ -14,6 +14,7 @@ import '../molecules/customer_360_card.dart';
 import '../services/sync_service.dart';
 import '../services/auth_service.dart';
 import '../core/env.dart';
+import '../organisms/customer_appointment_contact_sheet.dart';
 
 bool _looksLikeFilePath(String raw) =>
     (raw.startsWith('/') && !raw.startsWith('/images/')) ||
@@ -326,6 +327,13 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
         backgroundColor: AppColors.primaryColor,
         foregroundColor: Colors.white,
         elevation: 0,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.contact_phone_outlined),
+            tooltip: 'Contacto y WhatsApp',
+            onPressed: () => CustomerAppointmentContactSheet.show(context, _visita),
+          ),
+        ],
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator(color: AppColors.primaryColor))
@@ -472,6 +480,36 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                               style: TextStyle(fontSize: 13, color: Colors.grey[800]),
                             ),
                           ],
+                          const SizedBox(height: 14),
+                          InkWell(
+                            onTap: () => CustomerAppointmentContactSheet.show(context, _visita),
+                            borderRadius: BorderRadius.circular(10),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF25D366).withValues(alpha: 0.08),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: const Color(0xFF25D366).withValues(alpha: 0.3)),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Icon(Icons.contact_phone_outlined, size: 16, color: Color(0xFF075E54)),
+                                  const SizedBox(width: 8),
+                                  const Text(
+                                    'Ver Contacto • Ubicación • WhatsApp',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF075E54),
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  const Icon(Icons.chevron_right, size: 16, color: Color(0xFF075E54)),
+                                ],
+                              ),
+                            ),
+                          ),
                         ],
                       ),
                     ),

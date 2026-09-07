@@ -158,6 +158,23 @@ class ClienteRepository {
     );
   }
 
+  /// Obtiene un cliente local por id, server_id, tax_id o código Profit
+  Future<ClienteModel?> getClientePorIdOCodigo(String idOrTaxOrCode) async {
+    if (idOrTaxOrCode.trim().isEmpty) return null;
+    final val = idOrTaxOrCode.trim();
+    final db = await _db.database;
+    final res = await db.query(
+      'clientes',
+      where: 'id = ? OR server_id = ? OR tax_id = ? OR code_client_profit = ?',
+      whereArgs: [val, val, val, val],
+      limit: 1,
+    );
+    if (res.isNotEmpty) {
+      return ClienteModel.fromJson(res.first);
+    }
+    return null;
+  }
+
   /// Lista solo prospectos (clientes creados offline aún no oficializados).
   Future<List<ClienteModel>> getProspectos() async {
     return _repo.getListLocal<ClienteModel>(
