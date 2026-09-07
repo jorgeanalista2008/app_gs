@@ -35,6 +35,13 @@ class _EncuestaPageState extends State<EncuestaPage> {
   // Encuesta
   EncuestaModel? _encuesta;
   bool _isLoadingEncuesta = true;
+  // Preguntas que el SERVIDOR asignó a esta visita (visitas.question_ids),
+  // ANTES de resolverlas contra el catálogo local. Si esto es > 0 pero
+  // _encuesta termina con menos preguntas (o ninguna), el catálogo local
+  // está incompleto — no es "visita sin encuesta", es un fallo de sync que
+  // antes se dejaba pasar en silencio y perdía las respuestas del vendedor.
+  int _preguntasEsperadas = 0;
+  bool _reintentandoCatalogo = false;
 
   // GPS
   double? _lat;
@@ -82,6 +89,10 @@ class _EncuestaPageState extends State<EncuestaPage> {
     setState(() => _isLoadingEncuesta = true);
 
     try {
+      // Cuántas preguntas asignó el servidor, ANTES de resolverlas contra el
+      // catálogo local — es la referencia para detectar cache incompleto.
+      final esperadas = await _encuestaRepo.contarPreguntasAsignadas(widget.visita.id);
+
       // Prioridad: si la visita ya trae un pack asignado (agendada por el
       // admin con un tipo de encuesta, o elegido al crearla) usar esas
       // preguntas — nunca la plantilla genérica. Antes esto se ignoraba: toda
@@ -94,14 +105,16 @@ class _EncuestaPageState extends State<EncuestaPage> {
       }
 
       if (mounted) {
+        setState(() {
+          _preguntasEsperadas = esperadas;
+          _encuesta = encuesta;
+          _isLoadingEncuesta = false;
+        });
+
         if (encuesta != null && encuesta.questions.isNotEmpty) {
-          setState(() {
-            _encuesta = encuesta;
-            _isLoadingEncuesta = false;
-          });
           print('✅ Encuesta cargada localmente: ${encuesta.questions.length} preguntas');
-        } else {
-          setState(() => _isLoadingEncuesta = false);
+        } else if (esperadas == 0) {
+          // Genuina: el servidor no asignó ninguna pregunta a esta visita.
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('⚠️ No hay preguntas asignadas a esta visita.'),
@@ -109,6 +122,9 @@ class _EncuestaPageState extends State<EncuestaPage> {
             ),
           );
         }
+        // Si esperadas > 0 pero no se resolvió ninguna, _buildPreguntasSection
+        // muestra el bloqueo de "catálogo incompleto" — no un snackbar que
+        // desaparece y deja completar la visita igual sin respuestas.
       }
     } catch (e) {
       if (mounted) {
@@ -123,8 +139,43 @@ class _EncuestaPageState extends State<EncuestaPage> {
     }
   }
 
+  bool get _catalogoIncompleto =>
+      _preguntasEsperadas > 0 &&
+      (_encuesta == null || _encuesta!.questions.length < _preguntasEsperadas);
+
+  Future<void> _reintentarCatalogo() async {
+    setState(() => _reintentandoCatalogo = true);
+    final ok = await _encuestaRepo.refrescarCatalogoPreguntas();
+    if (!mounted) return;
+    setState(() => _reintentandoCatalogo = false);
+
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No se pudo actualizar el catálogo. Verifica tu conexión a internet.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+    await _loadEncuesta();
+  }
+
   void _enviarEncuesta() async {
     if (_formKey.currentState?.validate() != true) return;
+
+    // Defensa en profundidad: el botón ya está oculto/deshabilitado en este
+    // caso (ver build()), pero nunca completar sin encuesta si el catálogo
+    // local quedó incompleto — antes esto se colaba y perdía las respuestas.
+    if (_catalogoIncompleto) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Faltan preguntas por cargar. Toca "Reintentar" antes de guardar.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
 
     // Verificar preguntas requeridas
     if (_encuesta != null) {
@@ -222,11 +273,12 @@ class _EncuestaPageState extends State<EncuestaPage> {
                       _buildFotosSection(),
                     ],
                     const SizedBox(height: 32),
-                    AppButton(
-                      text: 'GUARDAR ENCUESTA',
-                      onPressed: _enviarEncuesta,
-                      isLoading: _isEnviando,
-                    ),
+                    if (!_catalogoIncompleto)
+                      AppButton(
+                        text: 'GUARDAR ENCUESTA',
+                        onPressed: _enviarEncuesta,
+                        isLoading: _isEnviando,
+                      ),
                     const SizedBox(height: 20),
                   ],
                 ),
@@ -286,6 +338,49 @@ class _EncuestaPageState extends State<EncuestaPage> {
 
   // ─── Preguntas ───
   Widget _buildPreguntasSection() {
+    if (_catalogoIncompleto) {
+      return Container(
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: Colors.red.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.red.withValues(alpha: 0.25)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.cloud_off, color: Colors.red, size: 20),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'No se pudieron cargar las preguntas de esta visita',
+                    style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'El servidor asignó $_preguntasEsperadas pregunta(s) a esta visita, pero no están disponibles sin conexión todavía. '
+              'Conéctate a internet y toca "Reintentar" — no se puede guardar la visita sin verlas.',
+              style: TextStyle(fontSize: 13, color: Colors.grey[700]),
+            ),
+            const SizedBox(height: 14),
+            SizedBox(
+              width: double.infinity,
+              child: AppButton(
+                text: 'REINTENTAR',
+                onPressed: _reintentarCatalogo,
+                isLoading: _reintentandoCatalogo,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     if (_encuesta == null || _encuesta!.questions.isEmpty) {
       return Container(
         padding: const EdgeInsets.all(16),

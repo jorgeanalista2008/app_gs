@@ -71,6 +71,106 @@ class EncuestaRepository {
     }
   }
 
+  /// Cantidad de preguntas que el SERVIDOR asignó a esta visita
+  /// (visitas.question_ids), sin importar si el catálogo local `preguntas`
+  /// las tiene cacheadas. Sirve para distinguir "visita sin encuesta" (0)
+  /// de "encuesta asignada pero catálogo local incompleto" (>0 pero
+  /// getEncuestaVisita devuelve menos preguntas de las esperadas).
+  Future<int> contarPreguntasAsignadas(String visitaId) async {
+    final db = await _db.database;
+    final visitaResult = await db.query(
+      'visitas',
+      where: 'id = ?',
+      whereArgs: [visitaId],
+      limit: 1,
+    );
+    if (visitaResult.isEmpty) return 0;
+    final questionIdsJson = visitaResult.first['question_ids']?.toString() ?? '[]';
+    try {
+      final parsed = jsonDecode(questionIdsJson) as List?;
+      return (parsed ?? []).length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Vuelve a bajar el catálogo completo de preguntas del servidor y
+  /// actualiza el cache local `preguntas`. Se usa cuando `getEncuestaVisita`
+  /// resuelve menos preguntas de las que el servidor asignó — típico de un
+  /// sync que corrió sin señal en campo. Sin este reintento, el vendedor
+  /// completaba la visita sin ver ni una pregunta y no se guardaba ninguna
+  /// respuesta, sin aviso de que algo faltó.
+  Future<bool> refrescarCatalogoPreguntas() async {
+    try {
+      final url = Uri.parse('${Env.apiBaseUrl}/visit/questions');
+      final response = await http.get(url).timeout(const Duration(seconds: 20));
+
+      if (response.statusCode != 200) {
+        print('❌ refrescarCatalogoPreguntas: status ${response.statusCode}');
+        return false;
+      }
+
+      final decoded = jsonDecode(response.body);
+      final List<dynamic> preguntas = decoded is List
+          ? decoded
+          : (decoded is Map && decoded['data'] is List ? decoded['data'] as List : []);
+
+      if (preguntas.isEmpty) return false;
+
+      const plantillaId = 'encuesta_general';
+      await _db.guardarPlantillaEncuesta(
+        id: plantillaId,
+        titulo: 'Encuesta de Visita',
+        descripcion: 'Cuestionario general de visitas a clientes',
+      );
+
+      final db = await _db.database;
+      for (final pregunta in preguntas) {
+        final p = Map<String, dynamic>.from(pregunta as Map);
+        final id = p['id']?.toString() ?? '';
+        if (id.isEmpty) continue;
+
+        // Mismo cuidado que en sync_service: no pisar una pregunta creada
+        // offline que ya se sincronizó bajo un id local distinto.
+        final yaExiste = await db.query(
+          'preguntas',
+          where: 'id = ? OR server_id = ?',
+          whereArgs: [id, id],
+          limit: 1,
+        );
+        if (yaExiste.isNotEmpty && yaExiste.first['id'] != id) continue;
+
+        final descripcion = p['description']?.toString() ?? '';
+        final tipo = p['question_type']?.toString() ?? 'TEXT';
+        final esRequerida = (p['is_required'] == true || p['is_required'] == 1) ? 1 : 0;
+
+        String? opcionesStr;
+        final opts = p['response_options'];
+        if (opts != null) {
+          opcionesStr = opts is String ? opts : jsonEncode(opts);
+        }
+
+        final orden = int.tryParse(p['sort_order']?.toString() ?? '0') ?? 0;
+
+        await _db.guardarPreguntaTemplate(
+          id: id,
+          encuestaId: plantillaId,
+          descripcion: descripcion,
+          tipo: tipo,
+          esRequerida: esRequerida,
+          opciones: opcionesStr,
+          orden: orden,
+          serverId: id,
+          sincronizado: 1,
+        );
+      }
+      return true;
+    } catch (e) {
+      print('❌ Error refrescando catálogo de preguntas: $e');
+      return false;
+    }
+  }
+
   /// Obtiene las preguntas específicas asignadas a una visita (por question_ids)
   /// Respeta el orden del array question_ids
   Future<EncuestaModel?> getEncuestaVisita(String visitaId) async {
