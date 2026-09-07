@@ -95,8 +95,23 @@ class _NuevaVisitaPageState extends State<NuevaVisitaPage> {
       final db = await _db.database;
 
       // Obtener question_ids del pack
-      final questions = await _packRepo.getPackQuestions(_packSeleccionado!.id);
-      final questionIds = questions.map((q) => int.tryParse(q.id) ?? 0).toList();
+      List<int> questionIds = _packSeleccionado!.questionIds;
+      if (questionIds.isEmpty) {
+        final packQuestionsData = await db.query(
+          'survey_pack_questions',
+          where: 'pack_id = ?',
+          whereArgs: [_packSeleccionado!.id],
+          orderBy: 'sort_order ASC',
+        );
+        questionIds = packQuestionsData
+            .map((pq) => int.tryParse(pq['question_id'].toString()))
+            .whereType<int>()
+            .toList();
+      }
+      if (questionIds.isEmpty) {
+        final questions = await _packRepo.getPackQuestions(_packSeleccionado!.id);
+        questionIds = questions.map((q) => int.tryParse(q.id) ?? 0).where((id) => id > 0).toList();
+      }
 
       final visitData = {
         'customer_id': _clienteSeleccionado!['id'],

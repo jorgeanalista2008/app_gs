@@ -13,19 +13,56 @@ import '../models/pregunta_model.dart';
 import '../molecules/customer_360_card.dart';
 import '../services/sync_service.dart';
 import '../services/auth_service.dart';
+import '../core/env.dart';
 
 bool _looksLikeFilePath(String raw) =>
-    raw.startsWith('/') || raw.startsWith('file:') || (raw.length > 2 && raw[1] == ':');
+    (raw.startsWith('/') && !raw.startsWith('/images/')) ||
+    raw.startsWith('file:') ||
+    (raw.length > 2 && raw[1] == ':');
 
 Widget _imageFromRaw(String raw, {required BoxFit fit}) {
   if (_looksLikeFilePath(raw)) {
     final path = raw.startsWith('file:') ? Uri.parse(raw).toFilePath() : raw;
-    return Image.file(File(path), fit: fit);
+    final file = File(path);
+    if (file.existsSync()) {
+      return Image.file(file, fit: fit);
+    }
   }
-  final normalized = raw.startsWith('data:')
-      ? raw.split(',').last
-      : raw.replaceAll(RegExp(r'\s'), '');
-  return Image.memory(base64Decode(normalized), fit: fit);
+  if (raw.startsWith('http://') || raw.startsWith('https://')) {
+    return Image.network(
+      raw,
+      fit: fit,
+      errorBuilder: (context, error, stackTrace) => const Center(
+        child: Icon(Icons.broken_image, color: Colors.grey, size: 32),
+      ),
+    );
+  }
+  if (raw.startsWith('/')) {
+    final fullUrl = '${Env.apiBaseUrl}$raw';
+    return Image.network(
+      fullUrl,
+      fit: fit,
+      errorBuilder: (context, error, stackTrace) => const Center(
+        child: Icon(Icons.broken_image, color: Colors.grey, size: 32),
+      ),
+    );
+  }
+  try {
+    final normalized = raw.startsWith('data:')
+        ? raw.split(',').last
+        : raw.replaceAll(RegExp(r'\s'), '');
+    return Image.memory(
+      base64Decode(normalized),
+      fit: fit,
+      errorBuilder: (context, error, stackTrace) => const Center(
+        child: Icon(Icons.broken_image, color: Colors.grey, size: 32),
+      ),
+    );
+  } catch (_) {
+    return const Center(
+      child: Icon(Icons.broken_image, color: Colors.grey, size: 32),
+    );
+  }
 }
 
 class DetalleVisitaPage extends StatefulWidget {
@@ -128,24 +165,32 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
             _respuestas = apiResult['answers'] as List;
             _lat = (apiResult['latitude'] is num) ? (apiResult['latitude'] as num).toDouble() : _lat;
             _lng = (apiResult['longitude'] is num) ? (apiResult['longitude'] as num).toDouble() : _lng;
+            _foto1Raw = apiResult['photo_1_url']?.toString() ??
+                        apiResult['photo_1']?.toString() ??
+                        (apiResult['photo_1_id'] != null ? '/images/${apiResult['photo_1_id']}/file' : null);
+            _foto2Raw = apiResult['photo_2_url']?.toString() ??
+                        apiResult['photo_2']?.toString() ??
+                        (apiResult['photo_2_id'] != null ? '/images/${apiResult['photo_2_id']}/file' : null);
             loadedFromBackend = true;
           }
         }
       }
 
-      // 4. Si la visita es local offline / sin sincronizar o falló la API, consultar SQLite local
-      if (!loadedFromBackend) {
+      // 4. Si faltan fotos o la visita es local offline / sin sincronizar, consultar SQLite local
+      if (!loadedFromBackend || (_foto1Raw == null && _foto2Raw == null)) {
         final rows = await _encuestaRepo.getRespuestas(widget.visita.id);
         if (rows.isNotEmpty) {
           final row = rows.first;
           final rawJson = row['respuestas_json'] as String?;
-          if (rawJson != null && rawJson.isNotEmpty) {
+          if (!loadedFromBackend && rawJson != null && rawJson.isNotEmpty) {
             _respuestas = jsonDecode(rawJson) as List;
           }
-          _lat = row['lat'] as double?;
-          _lng = row['lng'] as double?;
-          _foto1Raw = row['foto1_path'] as String?;
-          _foto2Raw = row['foto2_path'] as String?;
+          if (!loadedFromBackend) {
+            _lat = row['lat'] as double?;
+            _lng = row['lng'] as double?;
+          }
+          _foto1Raw ??= row['foto1_path'] as String?;
+          _foto2Raw ??= row['foto2_path'] as String?;
         }
       }
 
@@ -506,7 +551,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                     ],
                                   ),
                                 );
-                              }).toList(),
+                              }),
                             ],
                           ),
                         ),
@@ -597,7 +642,6 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                     res['description'] ??
                                     res['question_description'] ??
                                     'Pregunta ${res['question_id']}';
-                                final type = res['question_type'] ?? '';
                                 final optionId = res['answer_option']?.toString();
                                 final text = res['answer_text']?.toString();
 

@@ -129,10 +129,17 @@ class SurveyPackRepository {
 
       for (final p in todasPreguntasData) {
         final id = p['id'];
+        final serverId = p['server_id'];
         if (id != null) {
           final idInt = int.tryParse(id.toString());
           if (idInt != null) {
             preguntasMap[idInt] = p;
+          }
+        }
+        if (serverId != null) {
+          final serverIdInt = int.tryParse(serverId.toString());
+          if (serverIdInt != null) {
+            preguntasMap[serverIdInt] = p;
           }
         }
       }
@@ -182,9 +189,23 @@ class SurveyPackRepository {
     try {
       final db = await _db.database;
 
-      // Obtener las preguntas del pack
-      final questions = await getPackQuestions(packId);
-      final questionIds = questions.map((q) => int.tryParse(q.id) ?? 0).toList();
+      // Obtener question_ids directamente de la tabla de relación
+      final packQuestionsData = await db.query(
+        'survey_pack_questions',
+        where: 'pack_id = ?',
+        whereArgs: [packId],
+        orderBy: 'sort_order ASC',
+      );
+
+      List<int> questionIds = packQuestionsData
+          .map((pq) => int.tryParse(pq['question_id'].toString()))
+          .whereType<int>()
+          .toList();
+
+      if (questionIds.isEmpty) {
+        final questions = await getPackQuestions(packId);
+        questionIds = questions.map((q) => int.tryParse(q.id) ?? 0).where((id) => id > 0).toList();
+      }
 
       // Actualizar la visita con pack_id, pack_name, question_ids
       await db.update(
@@ -199,7 +220,7 @@ class SurveyPackRepository {
         whereArgs: [visitId],
       );
 
-      print('✅ Pack $packId asignado a visita $visitId');
+      print('✅ Pack $packId con ${questionIds.length} preguntas asignado a visita $visitId');
       return true;
     } catch (e) {
       print('❌ Error asignando pack a visita: $e');

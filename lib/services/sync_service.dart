@@ -252,22 +252,9 @@ class SyncService {
           descripcion: 'Cuestionario general de visitas a clientes',
         );
 
-        final db = await _db.database;
         for (var pregunta in preguntas) {
           final id = pregunta['id']?.toString() ?? '';
-
-          // Evitar duplicados: si ya existe localmente una pregunta con este
-          // server_id (p. ej. creada offline por un admin y ya sincronizada),
-          // no se vuelve a insertar bajo el id numérico del servidor.
-          final yaExiste = await db.query(
-            'preguntas',
-            where: 'id = ? OR server_id = ?',
-            whereArgs: [id, id],
-            limit: 1,
-          );
-          if (yaExiste.isNotEmpty && yaExiste.first['id'] != id) {
-            continue;
-          }
+          if (id.isEmpty) continue;
 
           final descripcion = pregunta['description']?.toString() ?? '';
           final tipo = pregunta['question_type']?.toString() ?? 'TEXT';
@@ -303,7 +290,7 @@ class SyncService {
 
       // 4. Descargar packs de preguntas
       print('📥 Descargando packs de preguntas desde el servidor...');
-      await _descargarPacks();
+      await _descargarPacks(email: username, password: pass);
       packsDescargados = await _contarPacksLocales();
 
     } catch (e) {
@@ -876,13 +863,35 @@ class SyncService {
   }
 
   /// Descargar packs de preguntas disponibles
-  Future<void> _descargarPacks() async {
+  Future<void> _descargarPacks({String? email, String? password}) async {
     try {
-      final packs = await GenericRepository.instance.getListOnline<Map<String, dynamic>>(
+      List<Map<String, dynamic>> packs = [];
+
+      // 1. Intentar vía GET /survey/packs (con JWT)
+      packs = await GenericRepository.instance.getListOnline<Map<String, dynamic>>(
         path: '/survey/packs',
-        nestedKey: 'data',
         fromJson: (json) => json,
       );
+
+      // 2. Fallback vía POST /survey/auth/packs con credenciales si GET no trajo datos
+      if (packs.isEmpty && email != null && password != null) {
+        final res = await GenericRepository.instance.executeRequest(
+          method: 'POST',
+          endpoint: '/survey/auth/packs',
+          payload: {
+            'email': email,
+            'password': password,
+          },
+        );
+        if (res.statusCode == 200 || res.statusCode == 201) {
+          final jsonResponse = jsonDecode(res.body);
+          if (jsonResponse is List) {
+            packs = jsonResponse.whereType<Map<String, dynamic>>().toList();
+          } else if (jsonResponse is Map<String, dynamic> && jsonResponse['data'] is List) {
+            packs = (jsonResponse['data'] as List).whereType<Map<String, dynamic>>().toList();
+          }
+        }
+      }
 
       if (packs.isEmpty) {
         print('⚠️ No se encontraron packs de preguntas');
@@ -917,6 +926,11 @@ class SyncService {
         // Guardar preguntas del pack si existen
         final questionIds = pack['question_ids'] ?? pack['questions'] ?? [];
         if (questionIds is List) {
+          await db.delete(
+            'survey_pack_questions',
+            where: 'pack_id = ?',
+            whereArgs: [packId],
+          );
           for (int i = 0; i < questionIds.length; i++) {
             final qId = questionIds[i];
             final questionId = int.tryParse(qId.toString());
@@ -929,7 +943,7 @@ class SyncService {
                   'sort_order': i,
                   'is_required': 1,
                 },
-                conflictAlgorithm: ConflictAlgorithm.ignore,
+                conflictAlgorithm: ConflictAlgorithm.replace,
               );
             }
           }

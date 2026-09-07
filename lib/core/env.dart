@@ -12,9 +12,11 @@
 // El valor SIEMPRE debe incluir el esquema (http:// o https://). Sin él,
 // Uri.parse revienta con "Scheme not starting with alphabetic character"
 // y toda petición falla — la app queda inutilizable.
+
 class Env {
   static const String apiBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'https://clientes.grupo-solsumed.com',
+    //defaultValue: 'https://clientes.grupo-solsumed.com',
+    defaultValue: 'http://192.168.0.103:3000',
   );
 }

@@ -101,6 +101,11 @@ class _EncuestaPageState extends State<EncuestaPage> {
       var encuesta = await _encuestaRepo.getEncuestaVisita(widget.visita.id);
 
       if (encuesta == null || encuesta.questions.isEmpty) {
+        await _encuestaRepo.refrescarCatalogoPreguntas();
+        encuesta = await _encuestaRepo.getEncuestaVisita(widget.visita.id);
+      }
+
+      if (encuesta == null || encuesta.questions.isEmpty) {
         encuesta = await _encuestaRepo.getPlantillaEncuesta(widget.plantillaId, widget.visita.id);
       }
 
@@ -141,7 +146,7 @@ class _EncuestaPageState extends State<EncuestaPage> {
 
   bool get _catalogoIncompleto =>
       _preguntasEsperadas > 0 &&
-      (_encuesta == null || _encuesta!.questions.length < _preguntasEsperadas);
+      (_encuesta == null || _encuesta!.questions.isEmpty);
 
   Future<void> _reintentarCatalogo() async {
     setState(() => _reintentandoCatalogo = true);

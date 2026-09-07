@@ -76,6 +76,8 @@ class EncuestaRepository {
   /// las tiene cacheadas. Sirve para distinguir "visita sin encuesta" (0)
   /// de "encuesta asignada pero catálogo local incompleto" (>0 pero
   /// getEncuestaVisita devuelve menos preguntas de las esperadas).
+  /// Cantidad de preguntas que el SERVIDOR asignó a esta visita
+  /// (visitas.question_ids o visitas.pack_id).
   Future<int> contarPreguntasAsignadas(String visitaId) async {
     final db = await _db.database;
     final visitaResult = await db.query(
@@ -86,20 +88,25 @@ class EncuestaRepository {
     );
     if (visitaResult.isEmpty) return 0;
     final questionIdsJson = visitaResult.first['question_ids']?.toString() ?? '[]';
+    final packId = visitaResult.first['pack_id']?.toString();
     try {
       final parsed = jsonDecode(questionIdsJson) as List?;
-      return (parsed ?? []).length;
+      if ((parsed ?? []).isNotEmpty) return parsed!.length;
+      if (packId != null && packId.isNotEmpty) {
+        final count = Sqflite.firstIntValue(await db.rawQuery(
+          'SELECT COUNT(*) FROM survey_pack_questions WHERE pack_id = ?',
+          [packId],
+        )) ?? 0;
+        return count;
+      }
+      return 0;
     } catch (_) {
       return 0;
     }
   }
 
   /// Vuelve a bajar el catálogo completo de preguntas del servidor y
-  /// actualiza el cache local `preguntas`. Se usa cuando `getEncuestaVisita`
-  /// resuelve menos preguntas de las que el servidor asignó — típico de un
-  /// sync que corrió sin señal en campo. Sin este reintento, el vendedor
-  /// completaba la visita sin ver ni una pregunta y no se guardaba ninguna
-  /// respuesta, sin aviso de que algo faltó.
+  /// actualiza el cache local `preguntas`.
   Future<bool> refrescarCatalogoPreguntas() async {
     try {
       final url = Uri.parse('${Env.apiBaseUrl}/visit/questions');
@@ -124,21 +131,10 @@ class EncuestaRepository {
         descripcion: 'Cuestionario general de visitas a clientes',
       );
 
-      final db = await _db.database;
       for (final pregunta in preguntas) {
         final p = Map<String, dynamic>.from(pregunta as Map);
         final id = p['id']?.toString() ?? '';
         if (id.isEmpty) continue;
-
-        // Mismo cuidado que en sync_service: no pisar una pregunta creada
-        // offline que ya se sincronizó bajo un id local distinto.
-        final yaExiste = await db.query(
-          'preguntas',
-          where: 'id = ? OR server_id = ?',
-          whereArgs: [id, id],
-          limit: 1,
-        );
-        if (yaExiste.isNotEmpty && yaExiste.first['id'] != id) continue;
 
         final descripcion = p['description']?.toString() ?? '';
         final tipo = p['question_type']?.toString() ?? 'TEXT';
@@ -171,13 +167,13 @@ class EncuestaRepository {
     }
   }
 
-  /// Obtiene las preguntas específicas asignadas a una visita (por question_ids)
+  /// Obtiene las preguntas específicas asignadas a una visita (por question_ids o pack_id)
   /// Respeta el orden del array question_ids
   Future<EncuestaModel?> getEncuestaVisita(String visitaId) async {
     try {
       final db = await _db.database;
 
-      // Obtener visita con sus question_ids
+      // Obtener visita con sus datos
       final visitaResult = await db.query(
         'visitas',
         where: 'id = ?',
@@ -194,41 +190,79 @@ class EncuestaRepository {
       final questionIdsJson = visita['question_ids']?.toString() ?? '[]';
       final packName = visita['pack_name']?.toString() ?? 'Encuesta personalizada';
       final customerId = visita['customer_id']?.toString() ?? '';
+      final packId = visita['pack_id']?.toString();
 
       // Parsear question_ids
-      List<int> questionIds;
+      List<int> questionIds = [];
       try {
         final parsed = jsonDecode(questionIdsJson) as List?;
         questionIds = (parsed ?? []).map((e) => int.parse(e.toString())).toList();
       } catch (e) {
         print('⚠️ Error parseando question_ids para visita $visitaId: $e');
-        return null;
       }
 
-      // Si no hay preguntas asignadas, retornar modelo vacío
-      if (questionIds.isEmpty) {
-        return EncuestaModel(
-          id: visitaId,
-          salespersonId: 'vendedor',
-          customerId: customerId,
-          status: 'PENDING',
-          questions: [],
-          answers: [],
-          packName: packName,
+      // Si question_ids está vacío pero la visita tiene pack_id, obtener question_ids del pack
+      if (questionIds.isEmpty && packId != null && packId.isNotEmpty) {
+        final packQuestions = await db.query(
+          'survey_pack_questions',
+          where: 'pack_id = ?',
+          whereArgs: [packId],
+          orderBy: 'sort_order ASC',
         );
+        questionIds = packQuestions
+            .map((pq) => int.tryParse(pq['question_id'].toString()))
+            .whereType<int>()
+            .toList();
+      }
+
+      // Si todavía no hay question_ids, buscar en cualquier pack activo
+      if (questionIds.isEmpty) {
+        final activePacks = await db.query(
+          'survey_packs',
+          where: 'is_active = 1',
+          limit: 1,
+        );
+        if (activePacks.isNotEmpty) {
+          final firstPackId = activePacks.first['id']?.toString();
+          if (firstPackId != null) {
+            final packQuestions = await db.query(
+              'survey_pack_questions',
+              where: 'pack_id = ?',
+              whereArgs: [firstPackId],
+              orderBy: 'sort_order ASC',
+            );
+            questionIds = packQuestions
+                .map((pq) => int.tryParse(pq['question_id'].toString()))
+                .whereType<int>()
+                .toList();
+          }
+        }
       }
 
       // Obtener todas las preguntas del catálogo
-      final todasPreguntasData = await db.query('preguntas');
+      var todasPreguntasData = await db.query('preguntas');
 
-      // Mapear por ID para búsqueda rápida
+      // Si el catálogo local está vacío, intentar refrescarlo del servidor
+      if (todasPreguntasData.isEmpty) {
+        await refrescarCatalogoPreguntas();
+        todasPreguntasData = await db.query('preguntas');
+      }
+
+      // Mapear por ID y por server_id para búsqueda rápida
       final preguntasMap = <int, Map<String, dynamic>>{};
       for (final p in todasPreguntasData) {
         final id = p['id'];
+        final serverId = p['server_id'];
         if (id != null) {
           final idInt = int.tryParse(id.toString());
           if (idInt != null) {
             preguntasMap[idInt] = p;
+          }
+        }
+        if (serverId != null) {
+          final serverIdInt = int.tryParse(serverId.toString());
+          if (serverIdInt != null) {
+            preguntasMap[serverIdInt] = p;
           }
         }
       }
@@ -255,6 +289,31 @@ class EncuestaRepository {
             responseOptions: responseOptions,
             sortOrder: qId,
             orderIndex: qId,
+          ));
+        }
+      }
+
+      // Si question_ids no emparejó pero existen preguntas en el catálogo, usarlas como fallback
+      if (preguntas.isEmpty && todasPreguntasData.isNotEmpty) {
+        for (int i = 0; i < todasPreguntasData.length; i++) {
+          final p = todasPreguntasData[i];
+          final opcionesStr = p['opciones']?.toString() ?? '';
+          final responseOptions = opcionesStr.isNotEmpty
+              ? PreguntaOption.parseOptions(opcionesStr)
+              : null;
+          final effectiveId = p['server_id']?.toString().isNotEmpty == true
+              ? p['server_id'].toString()
+              : (p['id']?.toString() ?? '');
+
+          preguntas.add(PreguntaModel(
+            id: effectiveId,
+            code: effectiveId,
+            description: p['descripcion']?.toString() ?? '',
+            questionType: p['tipo']?.toString() ?? 'TEXT',
+            isRequired: p['es_requerida'] == 1,
+            responseOptions: responseOptions,
+            sortOrder: i,
+            orderIndex: i,
           ));
         }
       }
@@ -408,12 +467,10 @@ class EncuestaRepository {
         arrayRespuestas.add(respuesta);
       });
 
-      // Sin respuestas no es un error: una visita completada sin encuesta
-      // contestada (todas las preguntas opcionales, o el vendedor las dejó
-      // en blanco) sigue siendo una visita válida. Antes esto devolvía
-      // `false`, encuesta_page.dart nunca llamaba a actualizarEstadoVisita,
-      // y la visita se quedaba en PENDING para siempre — nunca subía.
-      if (arrayRespuestas.isEmpty) return true;
+      // Si no hay respuestas ni fotos ni coordenadas, no hay nada que guardar en respuestas_pendientes
+      if (arrayRespuestas.isEmpty && foto1Path == null && foto2Path == null && lat == null && lng == null) {
+        return true;
+      }
 
       final id = await _db.guardarRespuesta(
         visitId: visitId,

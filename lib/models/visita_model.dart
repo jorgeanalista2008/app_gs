@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 class VisitaModel {
   final String id;
   final String customerId;
@@ -13,6 +15,10 @@ class VisitaModel {
   final String status;
   final String? completedAt;
   final bool sincronizado;
+  final String? packId;
+  final String? packName;
+  final String? packType;
+  final List<int> questionIds;
 
   VisitaModel({
     required this.id,
@@ -29,9 +35,32 @@ class VisitaModel {
     this.status = 'PENDING',
     this.completedAt,
     this.sincronizado = false,
+    this.packId,
+    this.packName,
+    this.packType,
+    this.questionIds = const [],
   });
 
   factory VisitaModel.fromJson(Map<String, dynamic> json) {
+    List<int> parsedQuestionIds = [];
+    final qIdsRaw = json['question_ids'];
+    if (qIdsRaw is List) {
+      parsedQuestionIds = qIdsRaw
+          .map((e) => int.tryParse(e.toString()) ?? 0)
+          .where((id) => id > 0)
+          .toList();
+    } else if (qIdsRaw is String && qIdsRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(qIdsRaw);
+        if (decoded is List) {
+          parsedQuestionIds = decoded
+              .map((e) => int.tryParse(e.toString()) ?? 0)
+              .where((id) => id > 0)
+              .toList();
+        }
+      } catch (_) {}
+    }
+
     return VisitaModel(
       id: json['id']?.toString() ?? '',
       customerId: json['customer_id']?.toString() ?? '',
@@ -49,6 +78,10 @@ class VisitaModel {
       status: json['status']?.toString() ?? 'PENDING',
       completedAt: json['completed_at']?.toString(),
       sincronizado: json['sincronizado'] == 1 || json['sincronizado'] == true,
+      packId: json['pack_id']?.toString(),
+      packName: json['pack_name']?.toString(),
+      packType: json['pack_type']?.toString(),
+      questionIds: parsedQuestionIds,
     );
   }
 
@@ -122,5 +155,9 @@ class VisitaModel {
     'status': status,
     'completed_at': completedAt,
     'sincronizado': sincronizado ? 1 : 0,
+    'pack_id': packId,
+    'pack_name': packName,
+    'pack_type': packType,
+    'question_ids': jsonEncode(questionIds),
   };
 }
