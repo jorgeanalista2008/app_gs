@@ -5,6 +5,8 @@ import '../core/app_colors.dart';
 import '../models/cliente_model.dart';
 import '../models/visita_model.dart';
 import '../repositories/cliente_repository.dart';
+import '../services/database_helper.dart';
+import '../repositories/survey_repository.dart';
 
 class CustomerAppointmentContactSheet extends StatefulWidget {
   final VisitaModel visita;
@@ -47,7 +49,7 @@ class _CustomerAppointmentContactSheetState
   void initState() {
     super.initState();
     _cliente = widget.cliente;
-    if (_cliente != null) {
+    if (_cliente != null && _cliente!.telefono.trim().isNotEmpty) {
       _isLoading = false;
     } else {
       _cargarCliente();
@@ -56,21 +58,115 @@ class _CustomerAppointmentContactSheetState
 
   Future<void> _cargarCliente() async {
     try {
-      ClienteModel? c;
-      if (widget.visita.customerId.isNotEmpty) {
-        c = await _clienteRepo.getClientePorIdOCodigo(widget.visita.customerId);
+      ClienteModel? c = widget.cliente;
+      final db = await DatabaseHelper.instance.database;
+
+      // 1. Buscar en tabla `clientes` local
+      if (c == null || c.telefono.trim().isEmpty) {
+        if (widget.visita.customerId.isNotEmpty) {
+          c = await _clienteRepo.getClientePorIdOCodigo(widget.visita.customerId);
+        }
+        if ((c == null || c.telefono.trim().isEmpty) && widget.visita.taxId.isNotEmpty) {
+          final byTax = await _clienteRepo.getClientePorIdOCodigo(widget.visita.taxId);
+          if (byTax != null) c = byTax;
+        }
+        if ((c == null || c.telefono.trim().isEmpty) && widget.visita.codeClientProfit.isNotEmpty) {
+          final byCode = await _clienteRepo.getClientePorIdOCodigo(widget.visita.codeClientProfit);
+          if (byCode != null) c = byCode;
+        }
       }
-      if (c == null && widget.visita.taxId.isNotEmpty) {
-        c = await _clienteRepo.getClientePorIdOCodigo(widget.visita.taxId);
+
+      // 2. Si no tiene teléfono, buscar en `cached_customers` (datos 360)
+      if (c == null || c.telefono.trim().isEmpty) {
+        final cached = await db.query(
+          'cached_customers',
+          where: 'id = ? OR code_client_profit = ?',
+          whereArgs: [widget.visita.customerId, widget.visita.codeClientProfit],
+          limit: 1,
+        );
+        if (cached.isNotEmpty) {
+          final row = cached.first;
+          final phoneCached = row['phone']?.toString().trim() ?? '';
+          final emailCached = row['email']?.toString().trim() ?? '';
+          final addrCached = row['address']?.toString().trim() ?? '';
+          final latCached = row['latitude'] is num ? (row['latitude'] as num).toDouble() : null;
+          final lngCached = row['longitude'] is num ? (row['longitude'] as num).toDouble() : null;
+
+          if (c != null) {
+            c = ClienteModel(
+              id: c.id,
+              name: c.name,
+              codeClientProfit: c.codeClientProfit,
+              taxId: c.taxId,
+              telefono: phoneCached.isNotEmpty ? phoneCached : c.telefono,
+              email: emailCached.isNotEmpty ? emailCached : c.email,
+              direccion: addrCached.isNotEmpty ? addrCached : c.direccion,
+              lat: latCached ?? c.lat,
+              lng: lngCached ?? c.lng,
+              contactName: c.contactName,
+              city: c.city,
+              notes: c.notes,
+            );
+          } else if (phoneCached.isNotEmpty || emailCached.isNotEmpty) {
+            c = ClienteModel(
+              id: widget.visita.customerId,
+              name: widget.visita.customerName,
+              codeClientProfit: widget.visita.codeClientProfit,
+              taxId: widget.visita.taxId,
+              telefono: phoneCached,
+              email: emailCached,
+              direccion: addrCached.isNotEmpty ? addrCached : widget.visita.address,
+              city: widget.visita.city,
+              lat: latCached,
+              lng: lngCached,
+            );
+          }
+        }
       }
-      if (c == null && widget.visita.codeClientProfit.isNotEmpty) {
-        c = await _clienteRepo.getClientePorIdOCodigo(widget.visita.codeClientProfit);
-      }
+
       if (mounted) {
         setState(() {
           _cliente = c;
           _isLoading = false;
         });
+      }
+
+      // 3. Si aún no tenemos teléfono y hay conexión, refrescar cliente en segundo plano
+      if ((c == null || c.telefono.trim().isEmpty) && widget.visita.customerId.isNotEmpty) {
+        SurveyRepository.instance.getCustomer360(customerId: widget.visita.customerId).then((c360) {
+          if (c360 != null && mounted) {
+            final phoneFromApi = c360.contact?.phone?.trim() ?? '';
+            final emailFromApi = c360.contact?.email?.trim() ?? '';
+            final addrFromApi = c360.contact?.address?.trim() ?? '';
+            final contactFromApi = c360.customer['respons']?.toString().trim() ??
+                c360.customer['contact_name']?.toString().trim() ??
+                '';
+            if (phoneFromApi.isNotEmpty || emailFromApi.isNotEmpty || contactFromApi.isNotEmpty) {
+              setState(() {
+                _cliente = ClienteModel(
+                  id: widget.visita.customerId,
+                  name: _cliente?.name ?? widget.visita.customerName,
+                  codeClientProfit: widget.visita.codeClientProfit,
+                  taxId: widget.visita.taxId,
+                  telefono: phoneFromApi.isNotEmpty ? phoneFromApi : (_cliente?.telefono ?? ''),
+                  email: emailFromApi.isNotEmpty ? emailFromApi : (_cliente?.email ?? ''),
+                  contactName: contactFromApi.isNotEmpty ? contactFromApi : _cliente?.contactName,
+                  direccion: addrFromApi.isNotEmpty ? addrFromApi : (_cliente?.direccion ?? widget.visita.address),
+                  city: _cliente?.city ?? widget.visita.city,
+                  lat: _cliente?.lat,
+                  lng: _cliente?.lng,
+                );
+              });
+              // Guardar en SQLite para que quede offline
+              db.update('clientes', {
+                if (phoneFromApi.isNotEmpty) 'telefono': phoneFromApi,
+                if (emailFromApi.isNotEmpty) 'email': emailFromApi,
+                if (contactFromApi.isNotEmpty) 'contact_name': contactFromApi,
+                if (addrFromApi.isNotEmpty) 'direccion': addrFromApi,
+              }, where: 'id = ? OR server_id = ?', whereArgs: [widget.visita.customerId, widget.visita.customerId]);
+            }
+          }
+        }).catchError((_) {});
       }
     } catch (e) {
       if (mounted) {
@@ -94,13 +190,6 @@ class _CustomerAppointmentContactSheetState
       return _cliente!.taxId;
     }
     return widget.visita.taxId.trim();
-  }
-
-  String get _codigoProfit {
-    if (_cliente != null && _cliente!.codeClientProfit.trim().isNotEmpty) {
-      return _cliente!.codeClientProfit;
-    }
-    return widget.visita.codeClientProfit.trim();
   }
 
   String get _telefono {
@@ -146,7 +235,6 @@ class _CustomerAppointmentContactSheetState
     buffer.writeln('━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     buffer.writeln('🏢 *Cliente:* $_nombreCliente');
     if (_rif.isNotEmpty) buffer.writeln('🆔 *RIF:* $_rif');
-    if (_codigoProfit.isNotEmpty) buffer.writeln('💼 *Cód. Profit:* $_codigoProfit');
     if (_contacto.isNotEmpty) buffer.writeln('👤 *Contacto:* $_contacto');
     if (_telefono.isNotEmpty) buffer.writeln('📞 *Teléfono:* $_telefono');
     if (_email.isNotEmpty) buffer.writeln('✉️ *Correo:* $_email');
@@ -212,15 +300,6 @@ class _CustomerAppointmentContactSheetState
     }
   }
 
-  Future<void> _hacerLlamada(String tel) async {
-    final clean = tel.replaceAll(RegExp(r'[^0-9+]'), '');
-    final uri = Uri.parse('tel:$clean');
-    try {
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(uri);
-      }
-    } catch (_) {}
-  }
 
   Future<void> _enviarEmail(String correo) async {
     final uri = Uri.parse('mailto:$correo?subject=Grupo%20Solsumed%20-%20Cita%20Agendada');
@@ -231,23 +310,36 @@ class _CustomerAppointmentContactSheetState
     } catch (_) {}
   }
 
-  Future<void> _enviarWhatsApp({String? telefonoDirecto}) async {
-    final mensaje = _generarResumenTexto();
-    final encodedMsg = Uri.encodeComponent(mensaje);
-
-    Uri uri;
-    if (telefonoDirecto != null && telefonoDirecto.trim().isNotEmpty) {
-      var clean = telefonoDirecto.replaceAll(RegExp(r'[^0-9+]'), '');
-      if (!clean.startsWith('+') && !clean.startsWith('58') && clean.startsWith('0')) {
-        clean = '58${clean.substring(1)}';
-      } else if (!clean.startsWith('+') && !clean.startsWith('58')) {
-        clean = '58$clean';
-      }
-      clean = clean.replaceAll('+', '');
-      uri = Uri.parse('https://wa.me/$clean?text=$encodedMsg');
-    } else {
-      uri = Uri.parse('https://api.whatsapp.com/send?text=$encodedMsg');
+  Future<void> _copiarNumero(String tel) async {
+    await Clipboard.setData(ClipboardData(text: tel));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Row(
+            children: [
+              const Icon(Icons.check_circle, color: Colors.white),
+              const SizedBox(width: 8),
+              Expanded(child: Text('Teléfono $tel copiado al portapapeles')),
+            ],
+          ),
+          backgroundColor: Colors.green[700],
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
     }
+  }
+
+  Future<void> _abrirWhatsAppDirecto(String tel) async {
+    if (tel.trim().isEmpty) return;
+    var clean = tel.replaceAll(RegExp(r'[^0-9+]'), '');
+    if (!clean.startsWith('+') && !clean.startsWith('58') && clean.startsWith('0')) {
+      clean = '58${clean.substring(1)}';
+    } else if (!clean.startsWith('+') && !clean.startsWith('58')) {
+      clean = '58$clean';
+    }
+    clean = clean.replaceAll('+', '');
+    final uri = Uri.parse('https://wa.me/$clean');
 
     try {
       if (await canLaunchUrl(uri)) {
@@ -267,73 +359,26 @@ class _CustomerAppointmentContactSheetState
     }
   }
 
-  void _mostrarOpcionesWhatsApp() {
-    if (_telefono.isNotEmpty) {
-      showModalBottomSheet(
-        context: context,
-        backgroundColor: Colors.white,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        ),
-        builder: (ctx) {
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text(
-                    'Enviar por WhatsApp',
-                    style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  ListTile(
-                    leading: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.green.withValues(alpha: 0.12),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.person, color: Colors.green),
-                    ),
-                    title: const Text('Enviar directo al cliente', style: TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: Text('WhatsApp a: $_telefono', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
-                    trailing: const Icon(Icons.send_rounded, color: Colors.green),
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      _enviarWhatsApp(telefonoDirecto: _telefono);
-                    },
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.blue.withValues(alpha: 0.12),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.share, color: Colors.blue),
-                    ),
-                    title: const Text('Compartir con otro contacto / grupo', style: TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: Text('Abrir selector de chats de WhatsApp', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
-                    trailing: const Icon(Icons.chevron_right, color: Colors.grey),
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      _enviarWhatsApp();
-                    },
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      );
-    } else {
-      _enviarWhatsApp();
+  Future<void> _compartirCitaWhatsApp() async {
+    final mensaje = _generarResumenTexto();
+    final encodedMsg = Uri.encodeComponent(mensaje);
+    final uri = Uri.parse('https://api.whatsapp.com/send?text=$encodedMsg');
+
+    try {
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      } else {
+        await launchUrl(uri, mode: LaunchMode.platformDefault);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('No se pudo abrir WhatsApp: $e'),
+            backgroundColor: Colors.red[700],
+          ),
+        );
+      }
     }
   }
 
@@ -461,38 +506,20 @@ class _CustomerAppointmentContactSheetState
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  if (_rif.isNotEmpty) ...[
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: Colors.grey[200],
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        'RIF: $_rif',
-                                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey[800]),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                  ],
-                                  if (_codigoProfit.isNotEmpty) ...[
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: Colors.blue.withValues(alpha: 0.1),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        'Cód: $_codigoProfit',
-                                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.blue),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
+                              if (_rif.isNotEmpty) ...[
+                                const SizedBox(height: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.grey[200],
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    'RIF: $_rif',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey[800]),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -526,14 +553,14 @@ class _CustomerAppointmentContactSheetState
                             value: _telefono,
                             actions: [
                               IconButton(
-                                icon: const Icon(Icons.call, color: Colors.green, size: 20),
-                                tooltip: 'Llamar',
-                                onPressed: () => _hacerLlamada(_telefono),
+                                icon: const Icon(Icons.copy_rounded, color: AppColors.textSecondary, size: 20),
+                                tooltip: 'Copiar número',
+                                onPressed: () => _copiarNumero(_telefono),
                               ),
                               IconButton(
-                                icon: const Icon(Icons.chat, color: Colors.green, size: 20),
-                                tooltip: 'Enviar WhatsApp directo',
-                                onPressed: () => _enviarWhatsApp(telefonoDirecto: _telefono),
+                                icon: const Icon(Icons.chat, color: Color(0xFF25D366), size: 20),
+                                tooltip: 'Mensaje directo por WhatsApp',
+                                onPressed: () => _abrirWhatsAppDirecto(_telefono),
                               ),
                             ],
                           )
@@ -670,11 +697,11 @@ class _CustomerAppointmentContactSheetState
                   ),
                   const SizedBox(width: 12),
 
-                  // Botón WhatsApp
+                  // Botón WhatsApp (Compartir datos de la cita)
                   Expanded(
                     flex: 1,
                     child: ElevatedButton.icon(
-                      onPressed: _mostrarOpcionesWhatsApp,
+                      onPressed: _compartirCitaWhatsApp,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFF25D366), // Color WhatsApp
                         foregroundColor: Colors.white,
@@ -684,7 +711,7 @@ class _CustomerAppointmentContactSheetState
                           borderRadius: BorderRadius.circular(12),
                         ),
                       ),
-                      icon: const Icon(Icons.chat, size: 18),
+                      icon: const Icon(Icons.share, size: 18),
                       label: const Text(
                         'WhatsApp',
                         style: TextStyle(

@@ -673,9 +673,13 @@ class DatabaseHelper {
           'name': cliente['name'] ?? 'Sin nombre',
           'code_client_profit': cliente['code_client_profit'] ?? '',
           'tax_id': cliente['tax_id'] ?? '',
-          'telefono': cliente['phone']?.toString() ?? cliente['telefono']?.toString() ?? '',
+          'telefono': cliente['phone']?.toString() ?? cliente['telefono']?.toString() ?? cliente['telefonos']?.toString() ?? '',
           'email': cliente['email']?.toString() ?? '',
-          'direccion': cliente['address']?.toString() ?? cliente['direccion']?.toString() ?? '',
+          'direccion': cliente['address']?.toString() ?? cliente['direccion']?.toString() ?? cliente['direc1']?.toString() ?? '',
+          'contact_name': cliente['contact_name']?.toString() ?? cliente['respons']?.toString() ?? '',
+          'city': cliente['city']?.toString() ?? '',
+          'lat': double.tryParse(cliente['latitude']?.toString() ?? cliente['lat']?.toString() ?? ''),
+          'lng': double.tryParse(cliente['longitude']?.toString() ?? cliente['lng']?.toString() ?? ''),
           'activo': activeVal,
           'tipo': cliente['type']?.toString() ?? cliente['tipo']?.toString() ?? '',
           'sincronizado': 1,
@@ -781,6 +785,39 @@ class DatabaseHelper {
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+
+      // Auto-actualizar / asegurar datos de contacto del cliente en SQLite si vienen en la visita
+      final custId = visita['customer_id']?.toString();
+      final phoneVal = (visita['phone']?.toString() ?? visita['telefono']?.toString() ?? visita['telefonos']?.toString() ?? '').trim();
+      final emailVal = (visita['email']?.toString() ?? '').trim();
+      final contactVal = (visita['contact_name']?.toString() ?? visita['respons']?.toString() ?? '').trim();
+      final latVal = double.tryParse(visita['latitude']?.toString() ?? visita['lat']?.toString() ?? '');
+      final lngVal = double.tryParse(visita['longitude']?.toString() ?? visita['lng']?.toString() ?? '');
+
+      if (custId != null && custId.isNotEmpty) {
+        final existingCust = await db.query('clientes', where: 'id = ? OR server_id = ?', whereArgs: [custId, custId], limit: 1);
+        if (existingCust.isNotEmpty) {
+          final toUpdate = <String, dynamic>{};
+          if (phoneVal.isNotEmpty && (existingCust.first['telefono'] == null || existingCust.first['telefono'].toString().trim().isEmpty)) {
+            toUpdate['telefono'] = phoneVal;
+          }
+          if (emailVal.isNotEmpty && (existingCust.first['email'] == null || existingCust.first['email'].toString().trim().isEmpty)) {
+            toUpdate['email'] = emailVal;
+          }
+          if (contactVal.isNotEmpty && (existingCust.first['contact_name'] == null || existingCust.first['contact_name'].toString().trim().isEmpty)) {
+            toUpdate['contact_name'] = contactVal;
+          }
+          if (latVal != null && (existingCust.first['lat'] == null || existingCust.first['lat'] == 0)) {
+            toUpdate['lat'] = latVal;
+          }
+          if (lngVal != null && (existingCust.first['lng'] == null || existingCust.first['lng'] == 0)) {
+            toUpdate['lng'] = lngVal;
+          }
+          if (toUpdate.isNotEmpty) {
+            await db.update('clientes', toUpdate, where: 'id = ?', whereArgs: [existingCust.first['id']]);
+          }
+        }
+      }
     }
   }
 
