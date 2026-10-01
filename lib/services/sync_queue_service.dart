@@ -257,6 +257,41 @@ class SyncQueueService {
       }
     }
 
+    final entityType = row['entity_type'] as String?;
+
+    // Si es visit_schedule, resolver el customer_id real del servidor si vino como ID local
+    if (entityType == 'visit_schedule' && payload != null) {
+      final rawCustId = payload['customer_id']?.toString();
+      if (rawCustId != null) {
+        final mappedId = await _db.getServerId('prospecto', rawCustId) ??
+            await _db.getServerId('cliente', rawCustId);
+        if (mappedId != null && mappedId.isNotEmpty) {
+          payload['customer_id'] = mappedId;
+        } else {
+          try {
+            final db = await _db.database;
+            final custRows = await db.query(
+              'clientes',
+              where: 'id = ? OR code_client_profit = ?',
+              whereArgs: [rawCustId, rawCustId],
+              limit: 1,
+            );
+            if (custRows.isNotEmpty) {
+              final sId = custRows.first['server_id']?.toString();
+              final isProspect = custRows.first['is_prospect'] == 1;
+              if (sId != null && sId.isNotEmpty && !isProspect) {
+                payload['customer_id'] = sId;
+              } else if (isProspect || sId == null || sId.isEmpty) {
+                print('ℹ️ [SyncQueue] #$id omitiendo auto-agenda en servidor para prospecto/cliente local ($rawCustId); la visita se sincronizará al completarse.');
+                await _markSuccess(id, '{"skipped": true, "reason": "local_or_prospect"}');
+                return false;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
     await _setInProgress(id);
 
     try {
@@ -306,6 +341,11 @@ class SyncQueueService {
           result.statusCode != 408 &&
           result.statusCode != 429 &&
           entityType != 'ubicacion') {
+        if (result.statusCode == 404 && entityType == 'visit_schedule') {
+          print('ℹ️ [SyncQueue] #$id: el servidor no encontró el cliente para auto-agendar; la visita se sincronizará al completarse.');
+          await _markSuccess(id, '{"skipped": true, "warning": "Cliente no encontrado para auto-agenda"}');
+          return false;
+        }
         await _markFailedPermanent(id, 'HTTP ${result.statusCode}: ${result.body}');
         return false;
       }
@@ -540,7 +580,8 @@ class SyncQueueService {
     return false;
   }
 
-  /// Auto-resuelve fallos previos con 409 que hayan quedado como failed_permanent.
+  /// Auto-resuelve fallos previos con 409 que hayan quedado como failed_permanent,
+  /// y limpia agendas fallidas por "Cliente no encontrado" para no bloquear la UI.
   Future<void> _resolveExistingIdempotentFailures() async {
     try {
       final db = await _db.database;
@@ -550,11 +591,16 @@ class SyncQueueService {
       );
       for (final row in rows) {
         final error = (row['last_error'] as String?) ?? '';
+        final entityType = (row['entity_type'] as String?) ?? '';
         final id = row['id'] as int;
         if (_isIdempotentConflict(row, error)) {
           print('🧹 [SyncQueue] Auto-resolviendo error 409 previo en operación #$id');
           await _markSuccess(id, error);
           await _invokeSuccessHandlers(row, error);
+        } else if (entityType == 'visit_schedule' &&
+            (error.contains('Cliente no encontrado') || error.contains('404'))) {
+          print('🧹 [SyncQueue] Eliminando auto-agenda fallida previa con 404 en operación #$id');
+          await db.delete('pending_operations', where: 'id = ?', whereArgs: [id]);
         }
       }
       await _emitCount();

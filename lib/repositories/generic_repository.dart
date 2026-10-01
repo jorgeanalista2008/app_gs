@@ -233,6 +233,9 @@ class GenericRepository {
     }
 
     print('📊 Status: ${response.statusCode}');
+    if (response.statusCode >= 400) {
+      print('❌ Error Body: ${response.body}');
+    }
     return (statusCode: response.statusCode, body: response.body);
   }
 

@@ -218,17 +218,23 @@ class SyncService {
 
         if (res.statusCode == 200 || res.statusCode == 201) {
           final jsonResponse = jsonDecode(res.body);
-          if (jsonResponse is Map<String, dynamic> && jsonResponse.containsKey('schedules')) {
-            final List<dynamic> schedulesList = jsonResponse['schedules'] as List;
+          List<dynamic>? schedulesList;
+          if (jsonResponse is List) {
+            schedulesList = jsonResponse;
+          } else if (jsonResponse is Map<String, dynamic>) {
+            schedulesList = (jsonResponse['schedules'] ?? jsonResponse['data']) as List?;
+          }
+
+          if (schedulesList != null && schedulesList.isNotEmpty) {
             final List<Map<String, dynamic>> visitas = schedulesList
                 .map((item) => Map<String, dynamic>.from(item as Map))
                 .toList();
 
-            if (visitas.isNotEmpty) {
-              await _db.guardarVisitas(visitas);
-              visitasDescargadas = visitas.length;
-              print('✅ $visitasDescargadas visitas guardadas localmente');
-            }
+            await _db.guardarVisitas(visitas);
+            visitasDescargadas = visitas.length;
+            print('✅ $visitasDescargadas visitas guardadas localmente');
+          } else {
+            print('ℹ️ No hay visitas programadas pendientes en el servidor');
           }
         } else {
           print('❌ Error al descargar visitas programadas (Status: ${res.statusCode})');

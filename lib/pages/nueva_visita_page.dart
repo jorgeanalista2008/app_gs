@@ -160,35 +160,44 @@ class _NuevaVisitaPageState extends State<NuevaVisitaPage> {
         });
         print('🆕 Creada visita manual ad-hoc con ID: $visitaId');
 
-        // Auto-agendar en el servidor de inmediato (PENDING). Antes esta
-        // visita solo existía local hasta completarse — no aparecía en la
-        // web ni en /admin/scheduled-visits mientras tanto. Se encola (no
-        // POST directo) para que el mismo mecanismo de retry+backoff+dedup
-        // de SyncQueueService la reintente si no hay red ahora mismo.
-        final salespersonId = await GenericRepository.instance.getUserId();
-        if (salespersonId != null) {
-          final userLocal = await _db.getUsuario(salespersonId);
-          if (userLocal != null) {
-            await SyncQueueService.instance.enqueue(
-              entityType: 'visit_schedule',
-              entityLocalId: visitaId,
-              operation: 'create',
-              httpMethod: 'POST',
-              endpoint: '/salesperson/auth/schedules/create',
-              payload: {
-                'email': userLocal['username'],
-                'password': userLocal['password'],
-                'customer_id': _clienteSeleccionado!['id'],
-                'visit_date_from': visitData['visit_date_from'],
-                'visit_date_to': visitData['visit_date_to'],
-                'priority': _prioridad,
-                if (_notasController.text.trim().isNotEmpty)
-                  'notes': _notasController.text.trim(),
-                'pack_id': _packSeleccionado!.id,
-              },
-            );
-            print('📤 [NuevaVisita] agenda encolada para subir: $visitaId');
+        // Auto-agendar en el servidor de inmediato (PENDING).
+        // Solo aplica a clientes regulares sincronizados con server_id válido (en dbo.customers).
+        // Si es un prospecto o un cliente local sin subir, la visita vive local hasta completarse
+        // y se sincronizará cuando se envíen las respuestas de la encuesta.
+        final rawCustomerId = _clienteSeleccionado!['id']?.toString() ?? '';
+        final serverId = _clienteSeleccionado!['server_id']?.toString() ??
+            await _db.getServerId('cliente', rawCustomerId);
+        final isProspect = _clienteSeleccionado!['is_prospect'] == 1 ||
+            _clienteSeleccionado!['is_prospect'] == true;
+
+        if (!isProspect && serverId != null && serverId.isNotEmpty) {
+          final salespersonId = await GenericRepository.instance.getUserId();
+          if (salespersonId != null) {
+            final userLocal = await _db.getUsuario(salespersonId);
+            if (userLocal != null) {
+              await SyncQueueService.instance.enqueue(
+                entityType: 'visit_schedule',
+                entityLocalId: visitaId,
+                operation: 'create',
+                httpMethod: 'POST',
+                endpoint: '/salesperson/auth/schedules/create',
+                payload: {
+                  'email': userLocal['username'],
+                  'password': userLocal['password'],
+                  'customer_id': serverId,
+                  'visit_date_from': visitData['visit_date_from'],
+                  'visit_date_to': visitData['visit_date_to'],
+                  'priority': _prioridad,
+                  if (_notasController.text.trim().isNotEmpty)
+                    'notes': _notasController.text.trim(),
+                  'pack_id': _packSeleccionado!.id,
+                },
+              );
+              print('📤 [NuevaVisita] agenda encolada para subir con server_id $serverId: $visitaId');
+            }
           }
+        } else {
+          print('ℹ️ [NuevaVisita] Visita ad-hoc para ${isProspect ? "prospecto" : "cliente local"} ($rawCustomerId) creada localmente; se subirá al completarse.');
         }
       }
 

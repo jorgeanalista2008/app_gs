@@ -330,9 +330,11 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
         builder: (_) => NuevaVisitaPage(
           clienteInicial: {
             'id': widget.cliente.id,
+            'server_id': widget.cliente.serverId ?? widget.cliente.id,
             'name': widget.cliente.name,
             'tax_id': widget.cliente.taxId,
             'code_client_profit': widget.cliente.codeClientProfit,
+            'is_prospect': widget.cliente.isProspect ? 1 : 0,
             'direccion': widget.cliente.direccion,
             'telefono': widget.cliente.telefono,
           },
