@@ -8,6 +8,7 @@ import 'package:workmanager/workmanager.dart';
 import 'auth_service.dart';
 import 'database_helper.dart';
 import 'device_identity_service.dart';
+import 'device_state_service.dart';
 import 'sync_queue_service.dart';
 import 'sync_service.dart';
 import '../repositories/survey_repository.dart';
@@ -76,8 +77,10 @@ Future<void> _capturarUbicacionBackground() async {
     final userId = AuthService.instance.userId ??
         await DeviceIdentityService.instance.lastKnownUserId();
     final deviceId = await DeviceIdentityService.instance.deviceId();
+    final batteryLevel = await DeviceStateService.getBatteryLevel();
+    final isCharging = await DeviceStateService.isCharging();
     final id = const Uuid().v4();
-    final recordedAt = pos.timestamp ?? DateTime.now();
+    final recordedAt = pos.timestamp;
     await DatabaseHelper.instance.insertarUbicacion(
       id: id,
       userId: userId,
@@ -88,6 +91,8 @@ Future<void> _capturarUbicacionBackground() async {
       altitude: pos.altitude,
       speed: pos.speed,
       heading: pos.heading,
+      batteryLevel: batteryLevel,
+      isCharging: isCharging,
       recordedAt: recordedAt,
       locationSource: 'background',
     );
@@ -107,13 +112,15 @@ Future<void> _capturarUbicacionBackground() async {
         'altitude': pos.altitude,
         'speed': pos.speed,
         'heading': pos.heading,
+        'battery_level': batteryLevel,
+        'is_charging': isCharging,
         'recorded_at': recordedAt.toUtc().toIso8601String(),
         'lugar_visita': false,
         'location_source': 'background',
       },
     );
     print('🌙 [BackgroundSync] muestra GPS capturada '
-        '${pos.latitude},${pos.longitude} (±${pos.accuracy.toStringAsFixed(0)}m)');
+        '${pos.latitude},${pos.longitude} (±${pos.accuracy.toStringAsFixed(0)}m, bat: $batteryLevel%)');
   } catch (e) {
     print('❌ [BackgroundSync] captura GPS falló: $e');
   }
@@ -197,11 +204,6 @@ Future<void> _scheduleRetry(Database db, String customerId, int attempt) async {
     final delaySeconds = attempt < backoffSeconds.length
         ? backoffSeconds[attempt - 1]
         : backoffSeconds.last;
-
-    final nextRetry = DateTime.now()
-        .add(Duration(seconds: delaySeconds))
-        .toUtc()
-        .toIso8601String();
 
     await db.update(
       'pending_survey_answers',

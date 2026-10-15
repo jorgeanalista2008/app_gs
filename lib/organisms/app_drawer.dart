@@ -8,6 +8,7 @@ import '../pages/admin_panel_page.dart';
 import '../pages/crear_pregunta_page.dart';
 import '../pages/asistencia_page.dart';
 import '../pages/tasas_cambio_page.dart';
+import '../pages/lista_precios_page.dart';
 
 class AppDrawer extends StatelessWidget {
   final String userName;
@@ -110,6 +111,18 @@ class AppDrawer extends StatelessWidget {
                 Navigator.push(
                   context,
                   MaterialPageRoute(builder: (context) => const CatalogoPage()),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.request_quote_rounded, color: AppColors.secondaryColor),
+              title: const Text('Lista de Precios'),
+              subtitle: const Text('Precios oficiales, stock y Excel'),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (context) => const ListaPreciosPage()),
                 );
               },
             ),

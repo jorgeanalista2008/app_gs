@@ -15,6 +15,7 @@ import '../services/sync_service.dart';
 import '../services/auth_service.dart';
 import '../core/env.dart';
 import '../organisms/customer_appointment_contact_sheet.dart';
+import '../organisms/cancelar_visita_dialog.dart';
 
 bool _looksLikeFilePath(String raw) =>
     (raw.startsWith('/') && !raw.startsWith('/images/')) ||
@@ -317,8 +318,25 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
 
   @override
   Widget build(BuildContext context) {
-    final statusColor = _visita.sincronizado ? Colors.green : Colors.blue;
-    final statusText = _visita.sincronizado ? 'Sincronizada' : 'Completada (Sin subir)';
+    final bool isCancelada = _visita.isCancelada;
+    final bool isPendiente = _visita.isPendiente;
+    final Color statusColor;
+    final String statusText;
+    final IconData statusIcon;
+
+    if (isCancelada) {
+      statusColor = Colors.red;
+      statusText = _visita.sincronizado ? 'Cancelada' : 'Cancelada (por subir)';
+      statusIcon = Icons.cancel;
+    } else if (isPendiente) {
+      statusColor = Colors.orange;
+      statusText = 'Pendiente';
+      statusIcon = Icons.pending_actions;
+    } else {
+      statusColor = _visita.sincronizado ? Colors.green : Colors.blue;
+      statusText = _visita.sincronizado ? 'Sincronizada' : 'Completada (Sin subir)';
+      statusIcon = _visita.sincronizado ? Icons.cloud_done : Icons.cloud_upload;
+    }
 
     return Scaffold(
       backgroundColor: Colors.grey[50],
@@ -328,6 +346,17 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
         foregroundColor: Colors.white,
         elevation: 0,
         actions: [
+          if (_visita.isPendiente)
+            IconButton(
+              icon: const Icon(Icons.cancel_outlined),
+              tooltip: 'Cancelar visita',
+              onPressed: () async {
+                final result = await CancelarVisitaDialog.show(context, _visita);
+                if (result == true) {
+                  _loadDetalle();
+                }
+              },
+            ),
           IconButton(
             icon: const Icon(Icons.contact_phone_outlined),
             tooltip: 'Contacto y WhatsApp',
@@ -342,6 +371,73 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  // BANNER CANCELACIÓN (si aplica)
+                  if (_visita.isCancelada) ...[
+                    Card(
+                      color: Colors.red[50],
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        side: BorderSide(color: Colors.red[200]!),
+                      ),
+                      elevation: 0,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(Icons.cancel, color: Colors.red, size: 22),
+                                const SizedBox(width: 8),
+                                const Text(
+                                  'Visita Cancelada',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.red,
+                                  ),
+                                ),
+                                const Spacer(),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.red.withValues(alpha: 0.15),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    _visita.sincronizado ? 'Sincronizada' : 'Por subir',
+                                    style: const TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.red,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Motivo informado por el vendedor:',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.black87,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _visita.notes.isNotEmpty
+                                  ? _visita.notes
+                                  : 'Sin motivo especificado.',
+                              style: TextStyle(fontSize: 13, color: Colors.red[900]),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+
                   // CARD GENERAL INFO
                   Card(
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -358,8 +454,8 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                 radius: 24,
                                 backgroundColor: AppColors.primaryColor.withValues(alpha: 0.1),
                                 child: Text(
-                                  widget.visita.customerName.isNotEmpty
-                                      ? widget.visita.customerName[0].toUpperCase()
+                                  _visita.customerName.isNotEmpty
+                                      ? _visita.customerName[0].toUpperCase()
                                       : '?',
                                   style: const TextStyle(
                                     fontSize: 20,
@@ -374,7 +470,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      widget.visita.customerName,
+                                      _visita.customerName,
                                       style: const TextStyle(
                                         fontSize: 16,
                                         fontWeight: FontWeight.bold,
@@ -383,7 +479,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                     ),
                                     const SizedBox(height: 4),
                                     Text(
-                                      'RIF: ${widget.visita.taxId} | Cód: ${widget.visita.codeClientProfit}',
+                                      'RIF: ${_visita.taxId} | Cód: ${_visita.codeClientProfit}',
                                       style: TextStyle(fontSize: 12, color: Colors.grey[600]),
                                     ),
                                   ],
@@ -392,16 +488,16 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                             ],
                           ),
                           const Divider(height: 24),
-                          if (widget.visita.city.isNotEmpty) ...[
+                          if (_visita.city.isNotEmpty) ...[
                             Row(
                               children: [
                                 const Icon(Icons.location_on, size: 16, color: Colors.grey),
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
-                                    widget.visita.address.isNotEmpty
-                                        ? '${widget.visita.address}, ${widget.visita.city}'
-                                        : widget.visita.city,
+                                    _visita.address.isNotEmpty
+                                        ? '${_visita.address}, ${_visita.city}'
+                                        : _visita.city,
                                     style: const TextStyle(fontSize: 13),
                                   ),
                                 ),
@@ -414,7 +510,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                               const Icon(Icons.calendar_today, size: 16, color: Colors.grey),
                               const SizedBox(width: 8),
                               Text(
-                                widget.visita.fechaRango,
+                                _visita.fechaRango,
                                 style: const TextStyle(fontSize: 13),
                               ),
                             ],
@@ -425,18 +521,18 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                 decoration: BoxDecoration(
-                                  color: _getPrioridadColor(widget.visita.priority).withValues(alpha: 0.1),
+                                  color: _getPrioridadColor(_visita.priority).withValues(alpha: 0.1),
                                   borderRadius: BorderRadius.circular(8),
                                   border: Border.all(
-                                    color: _getPrioridadColor(widget.visita.priority).withValues(alpha: 0.3),
+                                    color: _getPrioridadColor(_visita.priority).withValues(alpha: 0.3),
                                   ),
                                 ),
                                 child: Text(
-                                  widget.visita.prioridadTexto,
+                                  _visita.prioridadTexto,
                                   style: TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.bold,
-                                    color: _getPrioridadColor(widget.visita.priority),
+                                    color: _getPrioridadColor(_visita.priority),
                                   ),
                                 ),
                               ),
@@ -450,7 +546,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                 child: Row(
                                   children: [
                                     Icon(
-                                      widget.visita.sincronizado ? Icons.cloud_done : Icons.cloud_upload,
+                                      statusIcon,
                                       size: 14,
                                       color: statusColor,
                                     ),
@@ -468,7 +564,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                               ),
                             ],
                           ),
-                          if (widget.visita.notes.isNotEmpty) ...[
+                          if (_visita.notes.isNotEmpty && !_visita.isCancelada) ...[
                             const Divider(height: 24),
                             const Text(
                               'Notas de Planificación:',
@@ -476,7 +572,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              widget.visita.notes,
+                              _visita.notes,
                               style: TextStyle(fontSize: 13, color: Colors.grey[800]),
                             ),
                           ],
@@ -510,6 +606,30 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                               ),
                             ),
                           ),
+                          if (_visita.isPendiente) ...[
+                            const SizedBox(height: 10),
+                            SizedBox(
+                              width: double.infinity,
+                              child: OutlinedButton.icon(
+                                onPressed: () async {
+                                  final result = await CancelarVisitaDialog.show(context, _visita);
+                                  if (result == true) {
+                                    _loadDetalle();
+                                  }
+                                },
+                                icon: const Icon(Icons.cancel_outlined, size: 16, color: Colors.red),
+                                label: const Text(
+                                  'Cancelar Visita Programada',
+                                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.red),
+                                ),
+                                style: OutlinedButton.styleFrom(
+                                  side: BorderSide(color: Colors.red.withValues(alpha: 0.5)),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                  padding: const EdgeInsets.symmetric(vertical: 10),
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),

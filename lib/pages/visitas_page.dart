@@ -14,6 +14,7 @@ import '../services/sync_service.dart';
 import 'nueva_visita_page.dart';
 import 'detalle_visita_page.dart';
 import '../organisms/customer_appointment_contact_sheet.dart';
+import '../organisms/cancelar_visita_dialog.dart';
 
 class VisitasPage extends StatefulWidget {
   const VisitasPage({super.key});
@@ -32,6 +33,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
 
   List<VisitaModel> _programadas = [];
   List<VisitaModel> _completadas = [];
+  List<VisitaModel> _canceladas = [];
   List<VisitaModel> _visitasFiltradas = [];
   bool _isLoading = true;
   String? _error;
@@ -39,7 +41,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
+    _tabController = TabController(length: 3, vsync: this);
     _tabController.addListener(() {
       if (!_tabController.indexIsChanging) _aplicarFiltro();
     });
@@ -89,9 +91,17 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
             return dtB.compareTo(dtA);
           });
 
+        final canc = visitas.where((v) => v.isCancelada).toList()
+          ..sort((a, b) {
+            final dtA = DateTime.tryParse(a.visitDateFrom) ?? DateTime.fromMillisecondsSinceEpoch(0);
+            final dtB = DateTime.tryParse(b.visitDateFrom) ?? DateTime.fromMillisecondsSinceEpoch(0);
+            return dtB.compareTo(dtA);
+          });
+
         setState(() {
           _programadas = prog;
           _completadas = comp;
+          _canceladas = canc;
           _isLoading = false;
         });
         _aplicarFiltro();
@@ -107,7 +117,9 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
   }
 
   void _aplicarFiltro() {
-    final base = _tabController.index == 0 ? _programadas : _completadas;
+    final base = _tabController.index == 0
+        ? _programadas
+        : (_tabController.index == 1 ? _completadas : _canceladas);
     final query = _searchController.text.trim().toLowerCase();
     setState(() {
       if (query.isEmpty) {
@@ -152,8 +164,15 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
     }
   }
 
+  Future<void> _cancelarVisita(VisitaModel visita) async {
+    final result = await CancelarVisitaDialog.show(context, visita);
+    if (result == true) {
+      await _loadVisitas();
+    }
+  }
+
   void _onVisitaTapped(VisitaModel visita) async {
-    if (visita.isCompletada) {
+    if (visita.isCompletada || visita.isCancelada) {
       Navigator.push(
         context,
         MaterialPageRoute(
@@ -418,7 +437,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                   ),
                 ],
               ),
-              if (visita.notes.isNotEmpty) ...[
+              if (visita.notes.isNotEmpty && !visita.isCancelada) ...[
                 const SizedBox(height: 10),
                 Container(
                   width: double.infinity,
@@ -436,24 +455,76 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                   ),
                 ),
               ],
+              if (visita.isCancelada) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.red.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.red.withValues(alpha: 0.25)),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(Icons.cancel, size: 16, color: Colors.red),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Motivo de cancelación:',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.red,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              visita.notes.isNotEmpty ? visita.notes : 'Sin motivo especificado',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.red[900],
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(height: 12),
               const Divider(height: 1),
               const SizedBox(height: 10),
               Row(
                 children: [
                   Icon(
-                    visita.isCompletada ? Icons.event_available : Icons.calendar_today,
+                    visita.isCancelada
+                        ? Icons.cancel_outlined
+                        : (visita.isCompletada ? Icons.event_available : Icons.calendar_today),
                     size: 13,
-                    color: visita.isCompletada ? Colors.green[700] : Colors.grey[500],
+                    color: visita.isCancelada
+                        ? Colors.red[700]
+                        : (visita.isCompletada ? Colors.green[700] : Colors.grey[500]),
                   ),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      visita.isCompletada ? 'Realizada: ${visita.fechaCompletada}' : visita.fechaRango,
+                      visita.isCancelada
+                          ? 'Cancelada: ${visita.fechaRango}'
+                          : (visita.isCompletada ? 'Realizada: ${visita.fechaCompletada}' : visita.fechaRango),
                       style: TextStyle(
                         fontSize: 11.5,
-                        fontWeight: visita.isCompletada ? FontWeight.w600 : FontWeight.normal,
-                        color: visita.isCompletada ? Colors.green[800] : Colors.grey[600],
+                        fontWeight: (visita.isCompletada || visita.isCancelada) ? FontWeight.w600 : FontWeight.normal,
+                        color: visita.isCancelada
+                            ? Colors.red[800]
+                            : (visita.isCompletada ? Colors.green[800] : Colors.grey[600]),
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -493,6 +564,46 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                   ),
                 ),
               ),
+              if (visita.isPendiente) ...[
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _cancelarVisita(visita),
+                        icon: const Icon(Icons.cancel_outlined, size: 15, color: Colors.red),
+                        label: const Text(
+                          'Cancelar',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.red),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          side: BorderSide(color: Colors.red.withValues(alpha: 0.5)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 2,
+                      child: ElevatedButton.icon(
+                        onPressed: () => _onVisitaTapped(visita),
+                        icon: const Icon(Icons.assignment_turned_in_outlined, size: 15, color: Colors.white),
+                        label: const Text(
+                          'Realizar Visita',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white),
+                        ),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primaryColor,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          elevation: 0,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),
@@ -505,7 +616,11 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
     late String text;
     late IconData icon;
 
-    if (visita.isPendiente) {
+    if (visita.isCancelada) {
+      color = Colors.red;
+      text = visita.sincronizado ? 'Cancelada' : 'Cancelada (por subir)';
+      icon = Icons.cancel;
+    } else if (visita.isPendiente) {
       color = Colors.orange;
       text = 'Pendiente';
       icon = Icons.pending_actions;
@@ -569,19 +684,28 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
     }
 
     if (_visitasFiltradas.isEmpty) {
-      final esProgramadas = _tabController.index == 0;
+      final tabIdx = _tabController.index;
+      final IconData emptyIcon;
+      final String emptyText;
+      if (tabIdx == 0) {
+        emptyIcon = Icons.assignment_outlined;
+        emptyText = 'No hay visitas programadas';
+      } else if (tabIdx == 1) {
+        emptyIcon = Icons.assignment_turned_in_outlined;
+        emptyText = 'No hay visitas completadas';
+      } else {
+        emptyIcon = Icons.cancel_presentation_outlined;
+        emptyText = 'No hay visitas canceladas';
+      }
+
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              esProgramadas ? Icons.assignment_outlined : Icons.assignment_turned_in_outlined,
-              size: 60,
-              color: Colors.grey[400],
-            ),
+            Icon(emptyIcon, size: 60, color: Colors.grey[400]),
             const SizedBox(height: 16),
             Text(
-              esProgramadas ? 'No hay visitas programadas' : 'No hay visitas completadas',
+              emptyText,
               style: TextStyle(fontSize: 16, color: Colors.grey[600]),
             ),
           ],
@@ -622,6 +746,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
           tabs: [
             Tab(text: 'Programadas (${_programadas.length})'),
             Tab(text: 'Completadas (${_completadas.length})'),
+            Tab(text: 'Canceladas (${_canceladas.length})'),
           ],
         ),
         actions: const [

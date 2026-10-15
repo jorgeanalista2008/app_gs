@@ -17,6 +17,12 @@ class Env {
   static const String apiBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
     defaultValue: 'https://clientes.grupo-solsumed.com',
-    //defaultValue: 'http://192.168.0.106:3000',
+    //defaultValue: 'http://192.168.0.223:3000',
+  );
+
+  /// Token público de acceso de Mapbox para Grupo Solsumed
+  static const String mapboxAccessToken = String.fromEnvironment(
+    'MAPBOX_ACCESS_TOKEN',
+    defaultValue: '',
   );
 }

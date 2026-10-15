@@ -2,11 +2,13 @@ import 'dart:convert';
 import '../models/visita_model.dart';
 import '../services/database_helper.dart';
 import '../services/sync_queue_service.dart';
+import '../services/connectivity_service.dart';
 import 'generic_repository.dart';
 
 class VisitaRepository {
   final GenericRepository _repo = GenericRepository.instance;
   static const String scheduleEntityType = 'visit_schedule';
+  static const String scheduleStatusEntityType = 'visit_schedule_status';
 
   /// Registra handler en cola para mapear el server_id de una agenda
   /// ad-hoc ("Nueva Visita") tras subirse. Llamar UNA VEZ en main.dart.
@@ -15,6 +17,30 @@ class VisitaRepository {
       scheduleEntityType,
       _onScheduleCreated,
     );
+    SyncQueueService.instance.registerSuccessHandler(
+      scheduleStatusEntityType,
+      _onScheduleStatusUpdated,
+    );
+  }
+
+  static Future<void> _onScheduleStatusUpdated(
+    Map<String, dynamic> operation,
+    String responseBody,
+  ) async {
+    final localId = operation['entity_local_id']?.toString();
+    if (localId == null) return;
+    try {
+      final db = await DatabaseHelper.instance.database;
+      await db.update(
+        'visitas',
+        {'sincronizado': 1},
+        where: 'id = ?',
+        whereArgs: [localId],
+      );
+      print('✅ [VisitaRepository] estado de visita $localId sincronizado');
+    } catch (e) {
+      print('❌ [VisitaRepository] error marcando sincronizada visita $localId: $e');
+    }
   }
 
   static Future<void> _onScheduleCreated(
@@ -151,6 +177,116 @@ class VisitaRepository {
       where: "status = 'COMPLETED'",
       whereArgs: [],
     );
+  }
+
+  /// Cancela una visita programada, actualizando SQLite y sincronizando con la API
+  Future<bool> cancelarVisita(String id, {required String motivo}) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final db = await DatabaseHelper.instance.database;
+
+    final rows = await db.query('visitas', where: 'id = ?', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return false;
+    final visitaRow = rows.first;
+
+    final notaExistente = visitaRow['notes']?.toString().trim() ?? '';
+    final nuevaNota = notaExistente.isEmpty
+        ? '[CANCELADA]: $motivo'
+        : '$notaExistente\n[CANCELADA]: $motivo';
+
+    // 1. Actualizar localmente de inmediato
+    await db.update(
+      'visitas',
+      {
+        'status': 'CANCELLED',
+        'notes': nuevaNota,
+        'sincronizado': 0,
+        'updated_at': nowIso,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+
+    // 2. Resolver si tiene server_id (directo o mapeado)
+    String? serverId = int.tryParse(id) != null ? id : null;
+    serverId ??= await DatabaseHelper.instance.getServerId(scheduleEntityType, id);
+
+    // Si es una visita local ad-hoc que aún está pendiente en la cola de creación:
+    if (serverId == null) {
+      final pendingCreates = await db.query(
+        'pending_operations',
+        where: 'entity_local_id = ? AND entity_type = ? AND status = ?',
+        whereArgs: [id, scheduleEntityType, 'pending'],
+      );
+      if (pendingCreates.isNotEmpty) {
+        // La agenda nunca llegó a crearse en el backend: marcamos la creación como skipped
+        await db.update(
+          'pending_operations',
+          {
+            'status': 'skipped',
+            'server_response': '{"skipped": true, "reason": "cancelled_locally_before_push"}',
+          },
+          where: 'entity_local_id = ? AND entity_type = ?',
+          whereArgs: [id, scheduleEntityType],
+        );
+        await db.update('visitas', {'sincronizado': 1}, where: 'id = ?', whereArgs: [id]);
+        print('ℹ️ [VisitaRepository] Visita $id cancelada localmente antes de subir al servidor');
+        return true;
+      }
+    }
+
+    // 3. Sincronizar con el backend
+    final salespersonId = await GenericRepository.instance.getUserId();
+    String? email;
+    String? password;
+    if (salespersonId != null) {
+      final userLocal = await DatabaseHelper.instance.getUsuario(salespersonId);
+      if (userLocal != null) {
+        email = userLocal['username'];
+        password = userLocal['password'];
+      }
+    }
+
+    final payload = {
+      if (email != null) 'email': email,
+      if (password != null) 'password': password,
+      'status': 'CANCELLED',
+      'notes': nuevaNota,
+    };
+
+    // Si conocemos el server_id e intentamos envío directo online:
+    final isConnected = await ConnectivityService.instance.isConnected();
+    if (isConnected && serverId != null && email != null && password != null) {
+      try {
+        final res = await _repo.executeRequest(
+          method: 'POST',
+          endpoint: '/salesperson/auth/schedules/$serverId/status',
+          payload: payload,
+          timeout: const Duration(seconds: 15),
+        );
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          await db.update('visitas', {'sincronizado': 1}, where: 'id = ?', whereArgs: [id]);
+          print('✅ [VisitaRepository] Visita $id cancelada y sincronizada en servidor');
+          return true;
+        }
+      } catch (e) {
+        print('⚠️ [VisitaRepository] Error de red enviando cancelación directa: $e');
+      }
+    }
+
+    // 4. Si falló la subida online o estamos offline o aún no se conoce el server_id: encolar
+    await SyncQueueService.instance.enqueue(
+      entityType: scheduleStatusEntityType,
+      entityLocalId: id,
+      operation: 'cancel',
+      httpMethod: 'POST',
+      endpoint: serverId != null
+          ? '/salesperson/auth/schedules/$serverId/status'
+          : '/salesperson/auth/schedules/LOCAL_ID_$id/status',
+      payload: payload,
+    );
+    print('📥 [VisitaRepository] Cancelación de visita $id encolada para sincronizar');
+
+    return true;
   }
 
   String _formatDate(DateTime date) {

@@ -87,6 +87,7 @@ class VisitaModel {
 
   bool get isPendiente => status == 'PENDING';
   bool get isCompletada => status == 'COMPLETED';
+  bool get isCancelada => status == 'CANCELLED';
 
   String get prioridadTexto {
     switch (priority) {

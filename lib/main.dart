@@ -16,6 +16,7 @@ import 'repositories/visita_repository.dart';
 import 'pages/login_page.dart';
 import 'pages/biometric_login_page.dart';
 import 'pages/home_page.dart';
+import 'pages/lista_precios_page.dart';
 import 'core/app_colors.dart';
 
 void main() async {
@@ -69,6 +70,7 @@ class MyApp extends StatelessWidget {
         '/login': (context) => const LoginPage(),
         '/biometric': (context) => const BiometricLoginPage(),
         '/home': (context) => const HomePage(),
+        '/lista-precios': (context) => const ListaPreciosPage(),
       },
     );
   }

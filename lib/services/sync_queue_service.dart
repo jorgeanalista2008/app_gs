@@ -28,11 +28,12 @@ class SyncQueueService {
   StreamSubscription<ConnectivityResult>? _connSub;
   Timer? _periodicTimer;
   bool _draining = false;
+  bool _drainingUserVisible = false;
   bool _reauthTriedThisDrain = false;
 
   final StreamController<bool> _syncingController = StreamController<bool>.broadcast();
   Stream<bool> get syncingStream => _syncingController.stream;
-  bool get isDraining => _draining;
+  bool get isDraining => _drainingUserVisible;
 
   /// Callbacks ejecutados tras éxito de push.
   /// Firma: `(operationRow, responseBody) => Future<void>`.
@@ -115,7 +116,9 @@ class SyncQueueService {
       'updated_at': now,
     });
     print('📥 [SyncQueue] enqueued #$id $httpMethod $endpoint ($entityType)');
-    await _emitCount();
+    if (entityType != 'ubicacion') {
+      await _emitCount();
+    }
     return id;
   }
 
@@ -198,8 +201,8 @@ class SyncQueueService {
       return;
     }
     _draining = true;
-    _syncingController.add(true);
     _reauthTriedThisDrain = false;
+    bool hasEmittedSyncing = false;
     try {
       final db = await _db.database;
       final nowIso = DateTime.now().toUtc().toIso8601String();
@@ -215,7 +218,17 @@ class SyncQueueService {
         print('✅ [SyncQueue] cola vacía');
         return;
       }
-      print('🔁 [SyncQueue] procesando ${rows.length} operaciones');
+
+      // Solo mostramos estado de sync a la UI si hay operaciones visibles de usuario
+      // (el tracking GPS periódico de 'ubicacion' se procesa de forma transparente).
+      final hasUserOps = rows.any((r) => r['entity_type'] != 'ubicacion');
+      if (hasUserOps) {
+        _drainingUserVisible = true;
+        _syncingController.add(true);
+        hasEmittedSyncing = true;
+      }
+
+      print('🔁 [SyncQueue] procesando ${rows.length} operaciones (visibles: $hasUserOps)');
       for (final row in rows) {
         final networkDown = await _processRow(row);
         // Fallo de transporte (timeout/socket), no HTTP: el servidor está
@@ -231,7 +244,10 @@ class SyncQueueService {
       print('❌ [SyncQueue] drain error: $e');
     } finally {
       _draining = false;
-      _syncingController.add(false);
+      _drainingUserVisible = false;
+      if (hasEmittedSyncing) {
+        _syncingController.add(false);
+      }
       await _emitCount();
     }
   }
@@ -242,7 +258,7 @@ class SyncQueueService {
   Future<bool> _processRow(Map<String, dynamic> row) async {
     final id = row['id'] as int;
     final method = row['http_method'] as String;
-    final endpoint = row['endpoint'] as String;
+    String endpoint = row['endpoint'] as String;
     final payloadJson = row['payload_json'] as String?;
     final attempts = (row['attempts'] as int?) ?? 0;
     final maxAttempts = (row['max_attempts'] as int?) ?? _defaultMaxAttempts;
@@ -288,6 +304,22 @@ class SyncQueueService {
               }
             }
           } catch (_) {}
+        }
+      }
+    }
+
+    // Si es visit_schedule_status y el endpoint tiene ID local, resolver server_id
+    if (entityType == 'visit_schedule_status') {
+      final entityLocalId = row['entity_local_id']?.toString();
+      if (endpoint.contains('LOCAL_ID_') && entityLocalId != null) {
+        final serverId = await _db.getServerId('visit_schedule', entityLocalId);
+        if (serverId != null && serverId.isNotEmpty) {
+          endpoint = endpoint.replaceAll('LOCAL_ID_$entityLocalId', serverId);
+        } else {
+          print('ℹ️ [SyncQueue] #$id omitiendo actualización de estado de agenda local ($entityLocalId) sin server_id');
+          await _markSuccess(id, '{"skipped": true, "reason": "local_schedule_without_server_id"}');
+          await _invokeSuccessHandlers(row, '{"skipped": true}');
+          return false;
         }
       }
     }
@@ -341,9 +373,11 @@ class SyncQueueService {
           result.statusCode != 408 &&
           result.statusCode != 429 &&
           entityType != 'ubicacion') {
-        if (result.statusCode == 404 && entityType == 'visit_schedule') {
-          print('ℹ️ [SyncQueue] #$id: el servidor no encontró el cliente para auto-agendar; la visita se sincronizará al completarse.');
-          await _markSuccess(id, '{"skipped": true, "warning": "Cliente no encontrado para auto-agenda"}');
+        if (result.statusCode == 404 &&
+            (entityType == 'visit_schedule' || entityType == 'visit_schedule_status')) {
+          print('ℹ️ [SyncQueue] #$id: el servidor no encontró el registro ($entityType); marcando como resuelto.');
+          await _markSuccess(id, '{"skipped": true, "warning": "Recurso no encontrado en servidor"}');
+          await _invokeSuccessHandlers(row, '{"skipped": true}');
           return false;
         }
         await _markFailedPermanent(id, 'HTTP ${result.statusCode}: ${result.body}');
@@ -491,11 +525,17 @@ class SyncQueueService {
     } catch (_) {}
   }
 
-  /// Cantidad de operaciones aún por sincronizar.
-  Future<int> countPending() async {
+  /// Cantidad de operaciones aún por sincronizar visibles para el usuario.
+  ///
+  /// Por defecto excluye 'ubicacion' para que el tracking GPS periódico sea
+  /// 100% invisible para el usuario (no altera contadores ni banners).
+  Future<int> countPending({bool includeLocation = false}) async {
     final db = await _db.database;
+    final where = includeLocation
+        ? "status IN ('pending', 'in_progress')"
+        : "status IN ('pending', 'in_progress') AND entity_type != 'ubicacion'";
     final result = await db.rawQuery(
-      "SELECT COUNT(*) AS c FROM pending_operations WHERE status IN ('pending', 'in_progress')",
+      "SELECT COUNT(*) AS c FROM pending_operations WHERE $where",
     );
     return Sqflite.firstIntValue(result) ?? 0;
   }

@@ -8,11 +8,13 @@ import '../services/location_service.dart';
 import '../atoms/app_button.dart';
 import '../atoms/app_text_field.dart';
 import 'nuevo_prospecto_page.dart';
-import '../services/sync_queue_service.dart';
 import '../services/connectivity_service.dart';
 import '../atoms/sync_status_chip.dart';
 import '../organisms/connection_wrapper.dart';
 import 'customer_details_page.dart';
+import 'mapa_clientes_page.dart';
+
+enum FiltroGps { todos, soloConGps, sinGps }
 
 class ClientesPage extends StatefulWidget {
   const ClientesPage({super.key});
@@ -34,21 +36,62 @@ class _ClientesPageState extends State<ClientesPage>
   bool _isLoading = true;
   String? _error;
 
-  // "Cerca de mí": si activo ordena la lista por distancia y muestra badge km.
+  // Paginación incremental para alto rendimiento (evita lag con +1,000 clientes)
+  static const int _tamanoPagina = 25;
+  int _paginaActual = 1;
+  List<ClienteModel> _clientesPaginados = [];
+  final ScrollController _scrollController = ScrollController();
+
+  // Filtro inteligente: Cercanía y estado GPS
+  FiltroGps _filtroGps = FiltroGps.todos;
+  double? _maxRadioKm;
   bool _cercaDeMiActivo = false;
   double? _miLat;
   double? _miLng;
   bool _obteniendoGps = false;
   final Map<String, double> _distanciasKm = {};
 
+  bool _clienteTieneGps(ClienteModel c) {
+    return c.lat != null &&
+        c.lng != null &&
+        (c.lat != 0 || c.lng != 0) &&
+        !c.lat!.isNaN &&
+        !c.lng!.isNaN;
+  }
+
+  int get _conGpsCount {
+    final base = _tabController.index == 0 ? _clientes : _prospectos;
+    return base.where(_clienteTieneGps).length;
+  }
+
+  int get _sinGpsCount {
+    final base = _tabController.index == 0 ? _clientes : _prospectos;
+    return base.where((c) => !_clienteTieneGps(c)).length;
+  }
+
+  bool get _hayFiltrosActivos {
+    return _searchController.text.trim().length >= 2 ||
+        _cercaDeMiActivo ||
+        _filtroGps != FiltroGps.todos;
+  }
+
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     _tabController = TabController(length: 2, vsync: this);
     _tabController.addListener(() {
       if (!_tabController.indexIsChanging) _aplicarFiltro();
     });
     _loadClientes();
+  }
+
+  void _onScroll() {
+    if (_scrollController.hasClients &&
+        _scrollController.position.pixels >=
+            _scrollController.position.maxScrollExtent - 250) {
+      _cargarMas();
+    }
   }
 
   Future<void> _loadClientes() async {
@@ -91,13 +134,19 @@ class _ClientesPageState extends State<ClientesPage>
     final user = _authService.currentUser;
     final email = user?['username']?.toString();
     final password = user?['password']?.toString();
-    if (email == null || email.isEmpty || password == null || password.isEmpty) {
+    if (email == null ||
+        email.isEmpty ||
+        password == null ||
+        password.isEmpty) {
       return;
     }
 
     try {
       await _clienteRepo.sincronizarClientes(email: email, password: password);
-      await _clienteRepo.sincronizarProspectos(email: email, password: password);
+      await _clienteRepo.sincronizarProspectos(
+        email: email,
+        password: password,
+      );
     } catch (e) {
       print('⚠️ [ClientesPage] error sincronizando desde API: $e');
     }
@@ -120,9 +169,7 @@ class _ClientesPageState extends State<ClientesPage>
   /// Permite buscar "J40199" y matchear "J-40199731-7", "J401997317", etc.
   String _normRif(String? s) {
     if (s == null) return '';
-    return s
-        .toUpperCase()
-        .replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    return s.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
   }
 
   void _aplicarFiltro() {
@@ -132,7 +179,7 @@ class _ClientesPageState extends State<ClientesPage>
     final queryRif = _normRif(rawQuery);
     List<ClienteModel> lista;
 
-    // Iniciar búsqueda a partir de 2 letras
+    // 1. Iniciar búsqueda a partir de 2 letras
     if (query.length < 2) {
       lista = List.of(base);
     } else {
@@ -160,13 +207,31 @@ class _ClientesPageState extends State<ClientesPage>
       }).toList();
     }
 
+    // 2. Filtro de presencia de GPS
+    if (_filtroGps == FiltroGps.soloConGps) {
+      lista = lista.where(_clienteTieneGps).toList();
+    } else if (_filtroGps == FiltroGps.sinGps) {
+      lista = lista.where((c) => !_clienteTieneGps(c)).toList();
+    }
+
+    // 3. Filtro y orden por cercanía GPS
     if (_cercaDeMiActivo && _miLat != null && _miLng != null) {
       _distanciasKm.clear();
       for (final c in lista) {
-        if (c.lat != null && c.lng != null) {
+        if (_clienteTieneGps(c)) {
           _distanciasKm[c.id] = _distanciaKm(_miLat!, _miLng!, c.lat!, c.lng!);
         }
       }
+
+      // Si hay radio máximo, filtrar solo los que estén dentro del radio
+      if (_maxRadioKm != null) {
+        lista = lista.where((c) {
+          final dist = _distanciasKm[c.id];
+          return dist != null && dist <= _maxRadioKm!;
+        }).toList();
+      }
+
+      // Ordenar por distancia (menores distancias primero)
       lista.sort((a, b) {
         final da = _distanciasKm[a.id] ?? double.infinity;
         final db = _distanciasKm[b.id] ?? double.infinity;
@@ -174,7 +239,32 @@ class _ClientesPageState extends State<ClientesPage>
       });
     }
 
-    setState(() => _clientesFiltrados = lista);
+    setState(() {
+      _clientesFiltrados = lista;
+      _paginaActual = 1;
+      _actualizarPaginacion();
+    });
+
+    if (_scrollController.hasClients && _scrollController.offset > 0) {
+      _scrollController.jumpTo(0);
+    }
+  }
+
+  void _actualizarPaginacion() {
+    final fin = math.min(
+      _paginaActual * _tamanoPagina,
+      _clientesFiltrados.length,
+    );
+    _clientesPaginados = _clientesFiltrados.sublist(0, fin);
+  }
+
+  void _cargarMas() {
+    if (_clientesPaginados.length < _clientesFiltrados.length) {
+      setState(() {
+        _paginaActual++;
+        _actualizarPaginacion();
+      });
+    }
   }
 
   /// Haversine — distancia en km entre 2 coords GPS.
@@ -182,7 +272,8 @@ class _ClientesPageState extends State<ClientesPage>
     const r = 6371.0; // radio Tierra km
     final dLat = _deg2rad(lat2 - lat1);
     final dLng = _deg2rad(lng2 - lng1);
-    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+    final a =
+        math.sin(dLat / 2) * math.sin(dLat / 2) +
         math.cos(_deg2rad(lat1)) *
             math.cos(_deg2rad(lat2)) *
             math.sin(dLng / 2) *
@@ -199,38 +290,347 @@ class _ClientesPageState extends State<ClientesPage>
     return '${km.round()} km';
   }
 
-  Future<void> _toggleCercaDeMi() async {
-    if (_cercaDeMiActivo) {
-      setState(() {
-        _cercaDeMiActivo = false;
-        _distanciasKm.clear();
-      });
-      _aplicarFiltro();
-      return;
-    }
-    setState(() => _obteniendoGps = true);
-    try {
-      final pos = await LocationService.getCurrentLocation();
-      if (pos == null) {
+  Future<void> _activarCercania(double? radioKm) async {
+    if (_miLat == null || _miLng == null) {
+      setState(() => _obteniendoGps = true);
+      try {
+        final pos = await LocationService.getCurrentLocation();
+        if (pos == null) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'No se pudo obtener tu ubicación GPS. Revisa permisos o enciende el GPS.',
+              ),
+              backgroundColor: Colors.red,
+            ),
+          );
+          return;
+        }
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No se pudo obtener tu ubicación'),
-            backgroundColor: Colors.red,
-          ),
-        );
-        return;
-      }
-      if (!mounted) return;
-      setState(() {
         _miLat = pos.latitude;
         _miLng = pos.longitude;
-        _cercaDeMiActivo = true;
-      });
-      _aplicarFiltro();
-    } finally {
-      if (mounted) setState(() => _obteniendoGps = false);
+      } finally {
+        if (mounted) setState(() => _obteniendoGps = false);
+      }
     }
+
+    setState(() {
+      _cercaDeMiActivo = true;
+      _maxRadioKm = radioKm;
+    });
+    _aplicarFiltro();
+  }
+
+  void _desactivarCercania() {
+    setState(() {
+      _cercaDeMiActivo = false;
+      _maxRadioKm = null;
+      _distanciasKm.clear();
+    });
+    _aplicarFiltro();
+  }
+
+  void _limpiarFiltros() {
+    setState(() {
+      _searchController.clear();
+      _filtroGps = FiltroGps.todos;
+      _cercaDeMiActivo = false;
+      _maxRadioKm = null;
+      _distanciasKm.clear();
+    });
+    _aplicarFiltro();
+  }
+
+  void _abrirMapa() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const MapaClientesPage()),
+    );
+  }
+
+  void _mostrarModalCercania() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * 0.85,
+            ),
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: AppColors.primaryColor.withValues(
+                              alpha: 0.1,
+                            ),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.near_me,
+                            color: AppColors.primaryColor,
+                            size: 22,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Filtro por Cercanía GPS',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.textPrimary,
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'Ordena o restringe según tu distancia actual',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.grey,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          onPressed: () => Navigator.pop(ctx),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  const Divider(height: 1),
+                  ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 0,
+                    ),
+                    leading: const Icon(
+                      Icons.sort,
+                      color: AppColors.primaryColor,
+                      size: 22,
+                    ),
+                    title: const Text(
+                      'Más cercanos primero',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'Ordena todos los clientes con GPS de menor a mayor distancia',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    trailing: _cercaDeMiActivo && _maxRadioKm == null
+                        ? const Icon(
+                            Icons.check_circle,
+                            color: AppColors.primaryColor,
+                            size: 20,
+                          )
+                        : null,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _activarCercania(null);
+                    },
+                  ),
+                  ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 0,
+                    ),
+                    leading: const Icon(
+                      Icons.radar,
+                      color: AppColors.primaryColor,
+                      size: 22,
+                    ),
+                    title: const Text(
+                      'A menos de 2 km',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'Clientes en tu entorno inmediato',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    trailing: _cercaDeMiActivo && _maxRadioKm == 2.0
+                        ? const Icon(
+                            Icons.check_circle,
+                            color: AppColors.primaryColor,
+                            size: 20,
+                          )
+                        : null,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _activarCercania(2.0);
+                    },
+                  ),
+                  ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 0,
+                    ),
+                    leading: const Icon(
+                      Icons.radar,
+                      color: AppColors.primaryColor,
+                      size: 22,
+                    ),
+                    title: const Text(
+                      'A menos de 5 km',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'Clientes en la misma zona o sector',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    trailing: _cercaDeMiActivo && _maxRadioKm == 5.0
+                        ? const Icon(
+                            Icons.check_circle,
+                            color: AppColors.primaryColor,
+                            size: 20,
+                          )
+                        : null,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _activarCercania(5.0);
+                    },
+                  ),
+                  ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 0,
+                    ),
+                    leading: const Icon(
+                      Icons.radar,
+                      color: AppColors.primaryColor,
+                      size: 22,
+                    ),
+                    title: const Text(
+                      'A menos de 10 km',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'Clientes en la misma ciudad',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    trailing: _cercaDeMiActivo && _maxRadioKm == 10.0
+                        ? const Icon(
+                            Icons.check_circle,
+                            color: AppColors.primaryColor,
+                            size: 20,
+                          )
+                        : null,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _activarCercania(10.0);
+                    },
+                  ),
+                  ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 0,
+                    ),
+                    leading: const Icon(
+                      Icons.radar,
+                      color: AppColors.primaryColor,
+                      size: 22,
+                    ),
+                    title: const Text(
+                      'A menos de 25 km',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'Área metropolitana ampliada',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    trailing: _cercaDeMiActivo && _maxRadioKm == 25.0
+                        ? const Icon(
+                            Icons.check_circle,
+                            color: AppColors.primaryColor,
+                            size: 20,
+                          )
+                        : null,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _activarCercania(25.0);
+                    },
+                  ),
+                  if (_cercaDeMiActivo) ...[
+                    const Divider(height: 1),
+                    ListTile(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 0,
+                      ),
+                      leading: const Icon(
+                        Icons.clear,
+                        color: Colors.red,
+                        size: 22,
+                      ),
+                      title: const Text(
+                        'Desactivar filtro de cercanía',
+                        style: TextStyle(
+                          color: Colors.red,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _desactivarCercania();
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _abrirNuevoProspecto() async {
@@ -244,12 +644,9 @@ class _ClientesPageState extends State<ClientesPage>
     }
   }
 
-  void _filtrarClientes(String query) {
-    _aplicarFiltro();
-  }
-
   @override
   void dispose() {
+    _scrollController.dispose();
     _searchController.dispose();
     _tabController.dispose();
     super.dispose();
@@ -263,10 +660,12 @@ class _ClientesPageState extends State<ClientesPage>
         title: const Text(
           'Mis Clientes',
           style: TextStyle(
-            fontSize: 18,
+            fontSize: 17,
             fontWeight: FontWeight.bold,
             color: Colors.white,
           ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
         backgroundColor: AppColors.primaryColor,
         foregroundColor: Colors.white,
@@ -293,24 +692,38 @@ class _ClientesPageState extends State<ClientesPage>
         ),
         actions: [
           IconButton(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+            tooltip: 'Ver clientes en el mapa',
+            icon: const Icon(Icons.map, color: Colors.white, size: 21),
+            onPressed: _abrirMapa,
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             tooltip: _cercaDeMiActivo
-                ? 'Quitar orden por cercanía'
-                : 'Ordenar por cercanía a mi ubicación',
+                ? 'Ajustar filtro de cercanía'
+                : 'Filtrar por cercanía GPS',
             icon: _obteniendoGps
                 ? const SizedBox(
-                    width: 18,
-                    height: 18,
+                    width: 16,
+                    height: 16,
                     child: CircularProgressIndicator(
-                        color: Colors.white, strokeWidth: 2),
+                      color: Colors.white,
+                      strokeWidth: 2,
+                    ),
                   )
                 : Icon(
                     _cercaDeMiActivo ? Icons.near_me : Icons.near_me_outlined,
                     color: Colors.white,
+                    size: 21,
                   ),
-            onPressed: _obteniendoGps ? null : _toggleCercaDeMi,
+            onPressed: _obteniendoGps ? null : _mostrarModalCercania,
           ),
           const Padding(
-            padding: EdgeInsets.only(right: 12.0),
+            padding: EdgeInsets.only(left: 4.0, right: 8.0),
             child: Center(child: SyncStatusChip()),
           ),
         ],
@@ -325,56 +738,328 @@ class _ClientesPageState extends State<ClientesPage>
       body: ConnectionWrapper(
         child: Column(
           children: [
-          // Barra de búsqueda
-          Container(
-            padding: const EdgeInsets.all(16),
-            color: Colors.white,
-            child: AppTextField(
-              controller: _searchController,
-              labelText: 'Buscar cliente',
-              hintText: 'Escribe al menos 2 letras (Nombre, RIF, Código)...',
-              icon: Icons.search,
-              suffixIcon: _searchController.text.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.clear, size: 18),
-                      tooltip: 'Limpiar búsqueda',
-                      onPressed: () {
-                        _searchController.clear();
-                        _aplicarFiltro();
-                      },
-                    )
-                  : null,
-              onChanged: (_) => _aplicarFiltro(),
-              onSubmitted: (_) => _aplicarFiltro(),
-            ),
-          ),
-
-          // Contador de resultados
-          if (_clientesFiltrados.isNotEmpty && _searchController.text.trim().length >= 2)
+            // Barra de búsqueda y Filtros Rápidos
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              color: AppColors.primaryColor.withValues(alpha: 0.05),
-              child: Row(
+              color: Colors.white,
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '${_clientesFiltrados.length} de ${(_tabController.index == 0 ? _clientes : _prospectos).length} ${_tabController.index == 0 ? "clientes" : "prospectos"}',
-                    style: TextStyle(fontSize: 13, color: Colors.grey[600]),
+                  AppTextField(
+                    controller: _searchController,
+                    labelText: 'Buscar cliente',
+                    hintText:
+                        'Escribe al menos 2 letras (Nombre, RIF, Código)...',
+                    icon: Icons.search,
+                    suffixIcon: _searchController.text.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.clear, size: 18),
+                            tooltip: 'Limpiar búsqueda',
+                            onPressed: () {
+                              _searchController.clear();
+                              _aplicarFiltro();
+                            },
+                          )
+                        : null,
+                    onChanged: (_) => _aplicarFiltro(),
+                    onSubmitted: (_) => _aplicarFiltro(),
+                  ),
+                  const SizedBox(height: 10),
+
+                  // Fila horizontal de Filtros Inteligentes
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(),
+                    child: Row(
+                      children: [
+                        // Chip Cercanía GPS
+                        FilterChip(
+                          avatar: _obteniendoGps
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: AppColors.primaryColor,
+                                  ),
+                                )
+                              : Icon(
+                                  _cercaDeMiActivo
+                                      ? Icons.near_me
+                                      : Icons.near_me_outlined,
+                                  size: 16,
+                                  color: _cercaDeMiActivo
+                                      ? Colors.white
+                                      : AppColors.primaryColor,
+                                ),
+                          label: Text(
+                            _cercaDeMiActivo
+                                ? (_maxRadioKm != null
+                                      ? '< ${_maxRadioKm!.round()} km'
+                                      : 'Cercanos')
+                                : 'Cercanía GPS',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: _cercaDeMiActivo
+                                  ? Colors.white
+                                  : AppColors.textPrimary,
+                            ),
+                          ),
+                          selected: _cercaDeMiActivo,
+                          selectedColor: AppColors.primaryColor,
+                          backgroundColor: Colors.grey[100],
+                          showCheckmark: false,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 0,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            side: BorderSide(
+                              color: _cercaDeMiActivo
+                                  ? AppColors.primaryColor
+                                  : Colors.grey[300]!,
+                            ),
+                          ),
+                          onSelected: (_) => _mostrarModalCercania(),
+                        ),
+                        const SizedBox(width: 8),
+
+                        // Chip Con GPS
+                        FilterChip(
+                          avatar: Icon(
+                            Icons.location_on,
+                            size: 16,
+                            color: _filtroGps == FiltroGps.soloConGps
+                                ? Colors.white
+                                : Colors.green[700],
+                          ),
+                          label: Text(
+                            'Con GPS ($_conGpsCount)',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: _filtroGps == FiltroGps.soloConGps
+                                  ? Colors.white
+                                  : AppColors.textPrimary,
+                            ),
+                          ),
+                          selected: _filtroGps == FiltroGps.soloConGps,
+                          selectedColor: Colors.green[700],
+                          backgroundColor: Colors.grey[100],
+                          showCheckmark: false,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 0,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            side: BorderSide(
+                              color: _filtroGps == FiltroGps.soloConGps
+                                  ? Colors.green[700]!
+                                  : Colors.grey[300]!,
+                            ),
+                          ),
+                          onSelected: (selected) {
+                            setState(() {
+                              _filtroGps = selected
+                                  ? FiltroGps.soloConGps
+                                  : FiltroGps.todos;
+                            });
+                            _aplicarFiltro();
+                          },
+                        ),
+                        const SizedBox(width: 8),
+
+                        // Chip Sin GPS
+                        FilterChip(
+                          avatar: Icon(
+                            Icons.location_off_outlined,
+                            size: 16,
+                            color: _filtroGps == FiltroGps.sinGps
+                                ? Colors.white
+                                : Colors.orange[800],
+                          ),
+                          label: Text(
+                            'Sin GPS ($_sinGpsCount)',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: _filtroGps == FiltroGps.sinGps
+                                  ? Colors.white
+                                  : AppColors.textPrimary,
+                            ),
+                          ),
+                          selected: _filtroGps == FiltroGps.sinGps,
+                          selectedColor: Colors.orange[800],
+                          backgroundColor: Colors.grey[100],
+                          showCheckmark: false,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 0,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            side: BorderSide(
+                              color: _filtroGps == FiltroGps.sinGps
+                                  ? Colors.orange[800]!
+                                  : Colors.grey[300]!,
+                            ),
+                          ),
+                          onSelected: (selected) {
+                            setState(() {
+                              _filtroGps = selected
+                                  ? FiltroGps.sinGps
+                                  : FiltroGps.todos;
+                            });
+                            _aplicarFiltro();
+                          },
+                        ),
+                        const SizedBox(width: 8),
+
+                        // Chip Ver Mapa
+                        ActionChip(
+                          avatar: const Icon(
+                            Icons.map_outlined,
+                            size: 16,
+                            color: AppColors.primaryColor,
+                          ),
+                          label: const Text(
+                            'Ver Mapa',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.primaryColor,
+                            ),
+                          ),
+                          backgroundColor: AppColors.primaryColor.withValues(
+                            alpha: 0.08,
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 0,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            side: BorderSide(
+                              color: AppColors.primaryColor.withValues(
+                                alpha: 0.3,
+                              ),
+                            ),
+                          ),
+                          onPressed: _abrirMapa,
+                        ),
+
+                        // Chip Limpiar filtros (solo si hay filtros activos)
+                        if (_hayFiltrosActivos) ...[
+                          const SizedBox(width: 8),
+                          ActionChip(
+                            avatar: Icon(
+                              Icons.close,
+                              size: 15,
+                              color: Colors.red[700],
+                            ),
+                            label: Text(
+                              'Limpiar',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.red[700],
+                              ),
+                            ),
+                            backgroundColor: Colors.red.withValues(alpha: 0.08),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 0,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(20),
+                              side: BorderSide(
+                                color: Colors.red.withValues(alpha: 0.3),
+                              ),
+                            ),
+                            onPressed: _limpiarFiltros,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 ],
               ),
             ),
 
-          // Contenido principal
-          Expanded(child: _buildContent()),
-        ],
-      ),
+            // Banner inteligente de resultados (con filtros o paginación activa)
+            if (_hayFiltrosActivos || _clientesFiltrados.length > _tamanoPagina)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
+                color: AppColors.primaryColor.withValues(alpha: 0.05),
+                child: Row(
+                  children: [
+                    Icon(
+                      _hayFiltrosActivos
+                          ? Icons.filter_alt
+                          : Icons.format_list_bulleted,
+                      size: 16,
+                      color: AppColors.primaryColor,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Mostrando ${_clientesPaginados.length} de ${_clientesFiltrados.length} '
+                        '${_tabController.index == 0 ? "clientes" : "prospectos"}'
+                        '${_cercaDeMiActivo ? (_maxRadioKm != null ? " • a < ${_maxRadioKm!.round()} km" : " • por cercanía") : ""}'
+                        '${_filtroGps == FiltroGps.soloConGps
+                            ? " • con GPS"
+                            : _filtroGps == FiltroGps.sinGps
+                            ? " • sin GPS"
+                            : ""}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.grey[700],
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (_hayFiltrosActivos)
+                      InkWell(
+                        onTap: _limpiarFiltros,
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          child: Text(
+                            'Restablecer',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: AppColors.primaryColor,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+
+            // Contenido principal
+            Expanded(child: _buildContent()),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildContent() {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator(color: AppColors.primaryColor));
+      return const Center(
+        child: CircularProgressIndicator(color: AppColors.primaryColor),
+      );
     }
 
     if (_error != null) {
@@ -386,7 +1071,11 @@ class _ClientesPageState extends State<ClientesPage>
             const SizedBox(height: 16),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 32),
-              child: Text(_error!, style: TextStyle(color: Colors.grey[600]), textAlign: TextAlign.center),
+              child: Text(
+                _error!,
+                style: TextStyle(color: Colors.grey[600]),
+                textAlign: TextAlign.center,
+              ),
             ),
             const SizedBox(height: 16),
             AppButton(text: 'Reintentar', onPressed: _loadClientes),
@@ -397,39 +1086,120 @@ class _ClientesPageState extends State<ClientesPage>
 
     if (_clientesFiltrados.isEmpty) {
       final esProspectos = _tabController.index == 1;
+      final String mensaje;
+      if (_hayFiltrosActivos) {
+        mensaje =
+            'No se encontraron ${esProspectos ? "prospectos" : "clientes"} con los filtros aplicados.';
+      } else {
+        mensaje = esProspectos
+            ? 'No tienes prospectos. Usa el botón + para crear uno.'
+            : 'No tienes clientes. Conéctate a internet para cargarlos automáticamente.';
+      }
       return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              esProspectos ? Icons.person_add_outlined : Icons.people_outline,
-              size: 80,
-              color: Colors.grey[300],
-            ),
-            const SizedBox(height: 16),
-            Text(
-              _searchController.text.isEmpty
-                  ? (esProspectos
-                      ? 'No tienes prospectos. Usa el botón + para crear uno.'
-                      : 'No tienes clientes. Conéctate a internet para cargarlos automáticamente.')
-                  : 'No se encontraron ${esProspectos ? "prospectos" : "clientes"}',
-              style: TextStyle(fontSize: 16, color: Colors.grey[500]),
-              textAlign: TextAlign.center,
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 32),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                _hayFiltrosActivos
+                    ? Icons.search_off
+                    : (esProspectos
+                          ? Icons.person_add_outlined
+                          : Icons.people_outline),
+                size: 72,
+                color: Colors.grey[300],
+              ),
+              const SizedBox(height: 16),
+              Text(
+                mensaje,
+                style: TextStyle(fontSize: 15, color: Colors.grey[600]),
+                textAlign: TextAlign.center,
+              ),
+              if (_hayFiltrosActivos) ...[
+                const SizedBox(height: 16),
+                OutlinedButton.icon(
+                  onPressed: _limpiarFiltros,
+                  icon: const Icon(Icons.filter_alt_off, size: 18),
+                  label: const Text('Restablecer filtros'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.primaryColor,
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       );
     }
+
+    final hayMas = _clientesPaginados.length < _clientesFiltrados.length;
+    final mostrarPie = hayMas || _clientesFiltrados.length > _tamanoPagina;
 
     return RefreshIndicator(
       onRefresh: _loadClientes,
       color: AppColors.primaryColor,
       child: ListView.builder(
+        controller: _scrollController,
         padding: const EdgeInsets.all(16),
-        itemCount: _clientesFiltrados.length,
+        itemCount:
+            _clientesPaginados.length + (mostrarPie ? 1 : 0),
         itemBuilder: (context, index) {
-          final cliente = _clientesFiltrados[index];
-          return _buildClienteCard(cliente);
+          if (index < _clientesPaginados.length) {
+            final cliente = _clientesPaginados[index];
+            return _buildClienteCard(cliente);
+          }
+
+          // Pie de lista con paginación
+          if (hayMas) {
+            final restantes =
+                _clientesFiltrados.length - _clientesPaginados.length;
+            final siguientes = math.min(_tamanoPagina, restantes);
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: Column(
+                  children: [
+                    Text(
+                      'Mostrando ${_clientesPaginados.length} de ${_clientesFiltrados.length} • $restantes restantes',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: Colors.grey[600],
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _cargarMas,
+                      icon: const Icon(Icons.expand_more, size: 18),
+                      label: Text('Cargar siguientes $siguientes'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.primaryColor,
+                        side: const BorderSide(color: AppColors.primaryColor),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          } else {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Center(
+                child: Text(
+                  '✓ Fin de los resultados (${_clientesFiltrados.length} ${_tabController.index == 0 ? "clientes" : "prospectos"})',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.grey[500],
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            );
+          }
         },
       ),
     );
@@ -437,70 +1207,130 @@ class _ClientesPageState extends State<ClientesPage>
 
   Widget _buildClienteCard(ClienteModel cliente) {
     return Card(
-      margin: const EdgeInsets.only(bottom: 12),
+      margin: const EdgeInsets.only(bottom: 10),
       elevation: 2,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: InkWell(
         onTap: () => _mostrarDetalleCliente(cliente),
         borderRadius: BorderRadius.circular(12),
         child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Avatar con inicial
-              CircleAvatar(
-                radius: 28,
-                backgroundColor: AppColors.primaryColor.withValues(alpha: 0.1),
-                child: Text(
-                  cliente.name.isNotEmpty ? cliente.name[0].toUpperCase() : '?',
-                  style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: AppColors.primaryColor),
+              // Nombre completo aprovechando todo el ancho de la tarjeta
+              Text(
+                cliente.name,
+                style: const TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.textPrimary,
+                  height: 1.25,
                 ),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
               ),
-              const SizedBox(width: 16),
+              const SizedBox(height: 8),
 
-              // Info del cliente
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      cliente.name,
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    if (cliente.codeClientProfit.isNotEmpty)
-                      Text('Cód: ${cliente.codeClientProfit}', style: TextStyle(fontSize: 13, color: Colors.grey[600])),
-                    if (cliente.taxId.isNotEmpty)
-                      Text('RIF: ${cliente.taxId}', style: TextStyle(fontSize: 13, color: Colors.grey[600])),
-                    if (_cercaDeMiActivo && _distanciasKm.containsKey(cliente.id))
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.near_me, size: 12, color: AppColors.primaryColor),
-                            const SizedBox(width: 3),
-                            Text(
-                              _formatearDistancia(_distanciasKm[cliente.id]!),
-                              style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.primaryColor,
-                              ),
+              // Datos secundarios: Código, RIF, Distancia y Estado
+              Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        if (cliente.codeClientProfit.isNotEmpty)
+                          Text(
+                            'Cód: ${cliente.codeClientProfit}',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.grey[700],
                             ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
+                          ),
+                        if (cliente.taxId.isNotEmpty)
+                          Text(
+                            'RIF: ${cliente.taxId}',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.grey[600],
+                            ),
+                          ),
+                        if (_distanciasKm.containsKey(cliente.id))
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.primaryColor.withValues(
+                                alpha: 0.1,
+                              ),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.near_me,
+                                  size: 12,
+                                  color: AppColors.primaryColor,
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  _formatearDistancia(
+                                    _distanciasKm[cliente.id]!,
+                                  ),
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: AppColors.primaryColor,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else if (_clienteTieneGps(cliente))
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.green.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.location_on,
+                                  size: 12,
+                                  color: Colors.green[700],
+                                ),
+                                const SizedBox(width: 2),
+                                Text(
+                                  'GPS',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.green[700],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  _buildStatusBadge(cliente),
+                  const SizedBox(width: 4),
+                  Icon(Icons.chevron_right, size: 20, color: Colors.grey[400]),
+                ],
               ),
-
-              // Badge
-              _buildStatusBadge(cliente),
-              const SizedBox(width: 8),
-              Icon(Icons.chevron_right, color: Colors.grey[400]),
             ],
           ),
         ),
@@ -546,21 +1376,6 @@ class _ClientesPageState extends State<ClientesPage>
           fontWeight: FontWeight.w600,
           color: color,
         ),
-      ),
-    );
-  }
-
-  Widget _buildDetailRow(IconData icon, String label, String value) {
-    if (value.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Row(
-        children: [
-          Icon(icon, size: 20, color: AppColors.primaryColor),
-          const SizedBox(width: 12),
-          Text('$label: ', style: const TextStyle(fontWeight: FontWeight.w600)),
-          Expanded(child: Text(value, style: TextStyle(color: Colors.grey[700]))),
-        ],
       ),
     );
   }

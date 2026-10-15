@@ -117,8 +117,23 @@ class CustomerAnalyticsService {
       if (response.statusCode == 200) {
         print('✅ Invoices loaded');
         return jsonDecode(response.body);
+      } else if (response.statusCode == 401) {
+        print('❌ [getInvoices] 401 Credenciales inválidas');
+        throw Exception('Credenciales inválidas');
+      } else if (response.statusCode == 403) {
+        print('❌ [getInvoices] 403 Cliente no asignado');
+        throw Exception('Cliente no asignado a tu cartera');
+      } else {
+        print('❌ [getInvoices] HTTP ${response.statusCode}: ${response.body}');
+        String msg = 'Error en el servidor (${response.statusCode})';
+        try {
+          final err = jsonDecode(response.body);
+          if (err is Map && err['message'] != null) {
+            msg = err['message'].toString();
+          }
+        } catch (_) {}
+        throw Exception(msg);
       }
-      return null;
     } catch (e) {
       print('❌ Error getting invoices: $e');
       rethrow;

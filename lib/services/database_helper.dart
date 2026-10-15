@@ -21,7 +21,7 @@ class DatabaseHelper {
 
     return await openDatabase(
       path,
-      version: 18,
+      version: 19,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -138,6 +138,17 @@ class DatabaseHelper {
         }
         if (oldVersion < 18) {
           await _createAttendanceTable(db);
+        }
+        if (oldVersion < 19) {
+          try {
+            await db.execute('ALTER TABLE ubicaciones ADD COLUMN battery_level INTEGER');
+          } catch (_) {}
+          try {
+            await db.execute('ALTER TABLE ubicaciones ADD COLUMN is_charging INTEGER');
+          } catch (_) {}
+          try {
+            await db.execute('ALTER TABLE ubicaciones ADD COLUMN extra_data TEXT');
+          } catch (_) {}
         }
       },
     );
@@ -329,6 +340,9 @@ class DatabaseHelper {
         altitude REAL,
         speed REAL,
         heading REAL,
+        battery_level INTEGER,
+        is_charging INTEGER,
+        extra_data TEXT,
         recorded_at TEXT NOT NULL,
         lugar_visita INTEGER NOT NULL DEFAULT 0,
         visit_id TEXT,
@@ -697,6 +711,16 @@ class DatabaseHelper {
     return await db.query('clientes', orderBy: 'name ASC');
   }
 
+  /// Retorna solo los clientes con coordenadas GPS válidas (optimización mapa)
+  Future<List<Map<String, dynamic>>> getClientesConGps() async {
+    final db = await database;
+    return await db.query(
+      'clientes',
+      where: 'lat IS NOT NULL AND lng IS NOT NULL AND (lat != 0 OR lng != 0)',
+      orderBy: 'name ASC',
+    );
+  }
+
   Future<List<Map<String, dynamic>>> buscarClientes(String query) async {
     final db = await database;
     return await db.query(
@@ -752,9 +776,18 @@ class DatabaseHelper {
 
       final serverUpdatedAtIso = result.serverUpdatedAt?.toIso8601String();
       final currentLocalStatus = localRow != null ? localRow['status']?.toString() : null;
+      final currentLocalSync = localRow != null ? (localRow['sincronizado'] as int? ?? 1) : 1;
       final effectiveStatus = (currentLocalStatus == 'COMPLETED')
           ? 'COMPLETED'
-          : (visita['status']?.toString() ?? 'PENDING');
+          : (currentLocalStatus == 'CANCELLED' && currentLocalSync == 0)
+              ? 'CANCELLED'
+              : (visita['status']?.toString() ?? 'PENDING');
+      final effectiveNotes = (currentLocalStatus == 'CANCELLED' && currentLocalSync == 0)
+          ? (localRow?['notes'] ?? visita['notes'])
+          : visita['notes'];
+      final effectiveSync = (effectiveStatus == currentLocalStatus && currentLocalSync == 0)
+          ? 0
+          : 1;
 
       await db.insert(
         'visitas',
@@ -768,13 +801,13 @@ class DatabaseHelper {
           'tax_id': visita['tax_id'],
           'visit_date_from': visita['visit_date_from'],
           'visit_date_to': visita['visit_date_to'],
-          'notes': visita['notes'],
+          'notes': effectiveNotes,
           'priority': visita['priority'] ?? 1,
           'status': effectiveStatus,
           'completed_at': (effectiveStatus == 'COMPLETED')
               ? (localRow?['completed_at'] ?? visita['completed_at'] ?? DateTime.now().toIso8601String())
               : visita['completed_at'],
-          'sincronizado': (currentLocalStatus == 'COMPLETED' && localRow?['sincronizado'] == 1) ? 1 : 1,
+          'sincronizado': effectiveSync,
           'fecha_sync': nowIso,
           'updated_at': serverUpdatedAtIso ?? nowIso,
           'server_updated_at': serverUpdatedAtIso,
@@ -1382,6 +1415,9 @@ class DatabaseHelper {
     double? altitude,
     double? speed,
     double? heading,
+    int? batteryLevel,
+    bool? isCharging,
+    String? extraData,
     required DateTime recordedAt,
     bool lugarVisita = false,
     String? visitId,
@@ -1399,6 +1435,9 @@ class DatabaseHelper {
       'altitude': altitude,
       'speed': speed,
       'heading': heading,
+      'battery_level': batteryLevel,
+      'is_charging': isCharging != null ? (isCharging ? 1 : 0) : null,
+      'extra_data': extraData,
       'recorded_at': recordedAt.toUtc().toIso8601String(),
       'lugar_visita': lugarVisita ? 1 : 0,
       'visit_id': visitId,
