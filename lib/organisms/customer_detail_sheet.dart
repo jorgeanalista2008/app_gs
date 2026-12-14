@@ -8,6 +8,7 @@ import '../molecules/customer_stats_card.dart';
 import '../molecules/customer_churn_indicator.dart';
 import '../core/app_colors.dart';
 
+//rfer
 class CustomerDetailSheet extends StatefulWidget {
   final ClienteModel cliente;
   final CustomerAnalyticsService analyticsService;
@@ -119,9 +120,9 @@ class _CustomerDetailSheetState extends State<CustomerDetailSheet>
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error cargando facturas: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Error cargando facturas: $e')));
       }
     }
   }
@@ -154,7 +155,9 @@ class _CustomerDetailSheetState extends State<CustomerDetailSheet>
                 children: [
                   CircleAvatar(
                     radius: 28,
-                    backgroundColor: AppColors.primaryColor.withValues(alpha: 0.1),
+                    backgroundColor: AppColors.primaryColor.withValues(
+                      alpha: 0.1,
+                    ),
                     child: Text(
                       widget.cliente.name.isNotEmpty
                           ? widget.cliente.name[0].toUpperCase()
@@ -233,7 +236,10 @@ class _CustomerDetailSheetState extends State<CustomerDetailSheet>
         _buildDetailRow(Icons.phone, 'Teléfono', widget.cliente.telefono),
         _buildDetailRow(Icons.email, 'Email', widget.cliente.email),
         _buildDetailRow(
-            Icons.location_on, 'Dirección', widget.cliente.direccion),
+          Icons.location_on,
+          'Dirección',
+          widget.cliente.direccion,
+        ),
         _buildDetailRow(Icons.category, 'Tipo', widget.cliente.tipo),
         _buildDetailRow(
           Icons.check_circle,
@@ -293,7 +299,8 @@ class _CustomerDetailSheetState extends State<CustomerDetailSheet>
     return ListView(
       children: [
         if (_dashboard != null) CustomerDashboardCard(data: _dashboard!),
-        if (_stats != null) CustomerStatsCard(data: _convertStatsToMap(_stats!)),
+        if (_stats != null)
+          CustomerStatsCard(data: _convertStatsToMap(_stats!)),
         if (_ltv != null)
           CustomerChurnIndicator(
             churnScore: _ltv!.churnScore,
@@ -309,7 +316,11 @@ class _CustomerDetailSheetState extends State<CustomerDetailSheet>
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.receipt_long_outlined, size: 60, color: Colors.grey[300]),
+            Icon(
+              Icons.receipt_long_outlined,
+              size: 60,
+              color: Colors.grey[300],
+            ),
             const SizedBox(height: 12),
             const Text('Tap para cargar historial de facturas'),
             const SizedBox(height: 16),
