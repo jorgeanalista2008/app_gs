@@ -19,6 +19,14 @@ class VisitaModel {
   final String? packName;
   final String? packType;
   final List<int> questionIds;
+  final String? cancelReasonCode;
+  final String? cancelReasonNote;
+  final String? cancelPhoto1Path;
+  final String? cancelPhoto2Path;
+  final int? cancelPhoto1Id;
+  final int? cancelPhoto2Id;
+  final String? updatedAt;
+  final String? startedAt;
 
   VisitaModel({
     required this.id,
@@ -39,6 +47,14 @@ class VisitaModel {
     this.packName,
     this.packType,
     this.questionIds = const [],
+    this.cancelReasonCode,
+    this.cancelReasonNote,
+    this.cancelPhoto1Path,
+    this.cancelPhoto2Path,
+    this.cancelPhoto1Id,
+    this.cancelPhoto2Id,
+    this.updatedAt,
+    this.startedAt,
   });
 
   factory VisitaModel.fromJson(Map<String, dynamic> json) {
@@ -82,7 +98,50 @@ class VisitaModel {
       packName: json['pack_name']?.toString(),
       packType: json['pack_type']?.toString(),
       questionIds: parsedQuestionIds,
+      cancelReasonCode: json['cancel_reason_code']?.toString(),
+      cancelReasonNote: json['cancel_reason_note']?.toString(),
+      cancelPhoto1Path: json['cancel_photo_1_path']?.toString(),
+      cancelPhoto2Path: json['cancel_photo_2_path']?.toString(),
+      cancelPhoto1Id: json['cancel_photo_1_id'] is int
+          ? json['cancel_photo_1_id']
+          : int.tryParse(json['cancel_photo_1_id']?.toString() ?? ''),
+      cancelPhoto2Id: json['cancel_photo_2_id'] is int
+          ? json['cancel_photo_2_id']
+          : int.tryParse(json['cancel_photo_2_id']?.toString() ?? ''),
+      updatedAt: json['updated_at']?.toString(),
+      startedAt: json['started_at']?.toString(),
     );
+  }
+
+  bool get tieneEvidenciaCancelacion =>
+      (cancelPhoto1Path != null && cancelPhoto1Path!.isNotEmpty) ||
+      (cancelPhoto2Path != null && cancelPhoto2Path!.isNotEmpty);
+
+  static const Map<String, String> motivosCancelacion = {
+    'AUSENTE': 'Cliente ausente',
+    'CERRADO': 'Local cerrado',
+    'REAGENDAR': 'Solicitó reagendar',
+    'TRANSPORTE': 'Problema de transporte',
+    'SIN_TIEMPO': 'Falta de tiempo del cliente',
+    'SIN_FONDOS': 'Sin fondos para compra',
+    'DIRECCION': 'Dirección no localizada',
+    'OTRO': 'Otro motivo',
+  };
+
+  String get cancelReasonLabel =>
+      motivosCancelacion[cancelReasonCode] ?? cancelReasonCode ?? 'Sin categoría';
+
+  /// Duración entre `started_at` (apertura de la encuesta) y `completed_at`
+  /// — null si falta alguno de los dos (visitas previas a esta migración no
+  /// tienen `started_at`).
+  String? get duracionTexto {
+    if (startedAt == null || completedAt == null) return null;
+    final inicio = DateTime.tryParse(startedAt!);
+    final fin = DateTime.tryParse(completedAt!);
+    if (inicio == null || fin == null) return null;
+    final d = fin.difference(inicio);
+    if (d.isNegative) return null;
+    return '${d.inHours}h ${d.inMinutes % 60}m';
   }
 
   bool get isPendiente => status == 'PENDING';
@@ -160,5 +219,13 @@ class VisitaModel {
     'pack_name': packName,
     'pack_type': packType,
     'question_ids': jsonEncode(questionIds),
+    'cancel_reason_code': cancelReasonCode,
+    'cancel_reason_note': cancelReasonNote,
+    'cancel_photo_1_path': cancelPhoto1Path,
+    'cancel_photo_2_path': cancelPhoto2Path,
+    'cancel_photo_1_id': cancelPhoto1Id,
+    'cancel_photo_2_id': cancelPhoto2Id,
+    'updated_at': updatedAt,
+    'started_at': startedAt,
   };
 }

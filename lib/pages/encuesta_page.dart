@@ -69,6 +69,9 @@ class _EncuestaPageState extends State<EncuestaPage> {
       visitId: widget.visita.id,
       note: 'encuesta_inicio',
     );
+    // Proxy de "llegada" al cliente, para calcular duración de la visita
+    // (started_at → completed_at). Idempotente: no pisa un valor ya seteado.
+    _db.registrarInicioVisita(widget.visita.id);
   }
 
   Future<void> _getCurrentLocation() async {

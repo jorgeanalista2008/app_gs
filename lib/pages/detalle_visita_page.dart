@@ -282,6 +282,44 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
     );
   }
 
+  /// Igual que [_buildPhotoThumbnail] pero con un badge "Pendiente de subir"
+  /// cuando la foto aún no tiene `cancel_photo_X_id` (se subió localmente
+  /// pero el POST al servidor de imágenes no se confirmó todavía).
+  Widget _buildEvidenciaThumb(String rawImage, String label, {required bool subida}) {
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        _buildPhotoThumbnail(rawImage, label),
+        if (!subida)
+          Positioned(
+            top: -4,
+            right: -4,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.orange[700],
+                borderRadius: BorderRadius.circular(8),
+                boxShadow: [
+                  BoxShadow(color: Colors.black.withValues(alpha: 0.15), blurRadius: 3),
+                ],
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.cloud_off, color: Colors.white, size: 10),
+                  SizedBox(width: 3),
+                  Text(
+                    'Pendiente',
+                    style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.white),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget _buildPhotoThumbnail(String rawImage, String label) {
     return GestureDetector(
       onTap: () => _verImagenCompleta(rawImage, label),
@@ -416,6 +454,24 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                               ],
                             ),
                             const SizedBox(height: 10),
+                            if (_visita.cancelReasonCode != null) ...[
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: Colors.red.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  _visita.cancelReasonLabel,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.red,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                            ],
                             const Text(
                               'Motivo informado por el vendedor:',
                               style: TextStyle(
@@ -426,11 +482,43 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              _visita.notes.isNotEmpty
-                                  ? _visita.notes
-                                  : 'Sin motivo especificado.',
+                              (_visita.cancelReasonNote?.isNotEmpty ?? false)
+                                  ? _visita.cancelReasonNote!
+                                  : (_visita.notes.isNotEmpty
+                                      ? _visita.notes
+                                      : 'Sin motivo especificado.'),
                               style: TextStyle(fontSize: 13, color: Colors.red[900]),
                             ),
+                            if (_visita.tieneEvidenciaCancelacion) ...[
+                              const SizedBox(height: 12),
+                              const Text(
+                                'Evidencia fotográfica:',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.black87,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  if (_visita.cancelPhoto1Path != null)
+                                    _buildEvidenciaThumb(
+                                      _visita.cancelPhoto1Path!,
+                                      'Evidencia 1',
+                                      subida: _visita.cancelPhoto1Id != null,
+                                    ),
+                                  if (_visita.cancelPhoto1Path != null && _visita.cancelPhoto2Path != null)
+                                    const SizedBox(width: 12),
+                                  if (_visita.cancelPhoto2Path != null)
+                                    _buildEvidenciaThumb(
+                                      _visita.cancelPhoto2Path!,
+                                      'Evidencia 2',
+                                      subida: _visita.cancelPhoto2Id != null,
+                                    ),
+                                ],
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -516,7 +604,10 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                             ],
                           ),
                           const SizedBox(height: 12),
-                          Row(
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -536,7 +627,6 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 10),
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                 decoration: BoxDecoration(
@@ -544,6 +634,7 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                                 child: Row(
+                                  mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Icon(
                                       statusIcon,
@@ -562,6 +653,29 @@ class _DetalleVisitaPageState extends State<DetalleVisitaPage> {
                                   ],
                                 ),
                               ),
+                              if (_visita.duracionTexto != null)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: Colors.blue.withValues(alpha: 0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.timer_outlined, size: 14, color: Colors.blue[700]),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        'Duración: ${_visita.duracionTexto}',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.blue[700],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                             ],
                           ),
                           if (_visita.notes.isNotEmpty && !_visita.isCancelada) ...[

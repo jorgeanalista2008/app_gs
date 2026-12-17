@@ -1,5 +1,8 @@
+import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../core/app_colors.dart';
+import '../core/text_normalize.dart';
 import '../models/product_model.dart';
 import '../repositories/producto_repository.dart';
 import '../atoms/app_text_field.dart';
@@ -18,14 +21,29 @@ class _CatalogoPageState extends State<CatalogoPage> {
   final ProductoRepository _productoRepo = ProductoRepository();
   final TextEditingController _searchController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  Timer? _debounce;
 
-  List<ProductoModel> _productos = [];
+  List<ProductoModel> _productosTodos = [];
+  List<ProductoModel> _productosFiltrados = [];
+  List<ProductoModel> _productosPaginados = [];
   bool _isLoading = true;
-  bool _isLoadingMore = false;
   String? _error;
-  int _currentPage = 1;
-  bool _hasMorePages = true;
-  static const int _limit = 25;
+  String _marcaFiltro = '';
+  bool _soloConStock = true;
+
+  /// Marcas (`des_col`) detectadas en el catálogo ya cargado, para sugerir
+  /// mientras el vendedor escribe en el filtro de marca.
+  List<String> get _marcasDisponibles {
+    final marcas = <String>{};
+    for (final p in _productosTodos) {
+      if (p.desCol.trim().isNotEmpty) marcas.add(p.desCol.trim());
+    }
+    final lista = marcas.toList()..sort();
+    return lista;
+  }
+
+  static const int _tamanoPagina = 25;
+  int _paginaActual = 1;
 
   @override
   void initState() {
@@ -35,11 +53,10 @@ class _CatalogoPageState extends State<CatalogoPage> {
   }
 
   void _onScroll() {
-    if (_scrollController.position.pixels >=
-            _scrollController.position.maxScrollExtent - 200 &&
-        !_isLoadingMore &&
-        _hasMorePages) {
-      _loadMoreProductos();
+    if (_scrollController.hasClients &&
+        _scrollController.position.pixels >=
+            _scrollController.position.maxScrollExtent - 250) {
+      _cargarMas();
     }
   }
 
@@ -53,18 +70,18 @@ class _CatalogoPageState extends State<CatalogoPage> {
     setState(() {
       _isLoading = true;
       _error = null;
-      _currentPage = 1;
-      _hasMorePages = true;
     });
 
     try {
-      final productos = await _productoRepo.getProductos(page: _currentPage, limit: _limit);
+      // 1. Pintar de inmediato lo que ya hay en SQLite — funciona offline,
+      // no espera ningún chequeo de red.
+      final locales = await _productoRepo.getProductosLocales();
       if (mounted) {
         setState(() {
-          _productos = _ordenarProductos(productos);
+          _productosTodos = _ordenarProductos(locales);
           _isLoading = false;
-          _hasMorePages = productos.length >= _limit;
         });
+        _aplicarFiltro();
       }
     } catch (e) {
       if (mounted) {
@@ -73,61 +90,79 @@ class _CatalogoPageState extends State<CatalogoPage> {
           _isLoading = false;
         });
       }
+      return;
     }
-  }
 
-  Future<void> _loadMoreProductos() async {
-    if (_isLoadingMore || !_hasMorePages) return;
-    setState(() => _isLoadingMore = true);
+    // 2. Sincronizar con la API si hay conexión, y refrescar cuando
+    // termine. Un fallo acá no debe tapar el catálogo local ya pintado.
     try {
-      _currentPage++;
-      final nuevosProductos = await _productoRepo.getProductos(page: _currentPage, limit: _limit);
+      await _productoRepo.sincronizarProductos();
+      final actualizados = await _productoRepo.getProductosLocales();
       if (mounted) {
-        setState(() {
-          _productos.addAll(nuevosProductos);
-          _productos = _ordenarProductos(_productos);
-          _isLoadingMore = false;
-          _hasMorePages = nuevosProductos.length >= _limit;
-        });
+        setState(() => _productosTodos = _ordenarProductos(actualizados));
+        _aplicarFiltro();
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _isLoadingMore = false;
-          _currentPage--;
-        });
-      }
+      print('⚠️ [CatalogoPage] error sincronizando catálogo: $e');
     }
   }
 
-  Future<void> _buscarProductos(String query) async {
+  void _onSearchChanged(String query) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 300), _aplicarFiltro);
+  }
+
+  void _aplicarFiltro() {
+    final query = normalizeText(_searchController.text);
+    List<ProductoModel> lista;
+    if (query.length < 2) {
+      lista = List.of(_productosTodos);
+    } else {
+      lista = _productosTodos.where((p) {
+        return normalizeText(p.artDes).contains(query) ||
+            normalizeText(p.coArt).contains(query) ||
+            normalizeText(p.desCol).contains(query) ||
+            normalizeText(p.catDes).contains(query) ||
+            normalizeText(p.linDes).contains(query);
+      }).toList();
+    }
+
+    final marcaQuery = normalizeText(_marcaFiltro);
+    if (marcaQuery.isNotEmpty) {
+      lista = lista.where((p) => normalizeText(p.desCol).contains(marcaQuery)).toList();
+    }
+
+    if (_soloConStock) {
+      lista = lista.where((p) => p.tieneStock).toList();
+    }
+
     setState(() {
-      _isLoading = true;
-      _error = null;
+      _productosFiltrados = lista;
+      _paginaActual = 1;
+      _actualizarPaginacion();
     });
-    try {
-      final productos = query.isEmpty
-          ? await _productoRepo.getProductos(page: 1, limit: _limit)
-          : await _productoRepo.buscarProductos(query);
-      if (mounted) {
-        setState(() {
-          _productos = _ordenarProductos(productos);
-          _isLoading = false;
-          _hasMorePages = query.isEmpty && productos.length >= _limit;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = 'Error al buscar: $e';
-          _isLoading = false;
-        });
-      }
+    if (_scrollController.hasClients && _scrollController.offset > 0) {
+      _scrollController.jumpTo(0);
+    }
+  }
+
+  void _actualizarPaginacion() {
+    final fin = math.min(_paginaActual * _tamanoPagina, _productosFiltrados.length);
+    _productosPaginados = _productosFiltrados.sublist(0, fin);
+  }
+
+  void _cargarMas() {
+    if (_productosPaginados.length < _productosFiltrados.length) {
+      setState(() {
+        _paginaActual++;
+        _actualizarPaginacion();
+      });
     }
   }
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _searchController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -151,14 +186,124 @@ class _CatalogoPageState extends State<CatalogoPage> {
             child: AppTextField(
               controller: _searchController,
               labelText: 'Buscar producto',
-              hintText: 'Nombre, código o categoría...',
+              hintText: 'Nombre, código, marca o categoría...',
               icon: Icons.search,
-              onSubmitted: _buscarProductos,
+              suffixIcon: _searchController.text.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear, size: 18),
+                      onPressed: () {
+                        _searchController.clear();
+                        _aplicarFiltro();
+                      },
+                    )
+                  : null,
+              onChanged: _onSearchChanged,
+              onSubmitted: (_) => _aplicarFiltro(),
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            color: Colors.white,
+            child: Row(
+              children: [
+                Expanded(child: _buildFiltroMarca()),
+                if (_marcaFiltro.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  IconButton(
+                    icon: const Icon(Icons.clear, size: 18),
+                    tooltip: 'Quitar filtro de marca',
+                    onPressed: () {
+                      setState(() => _marcaFiltro = '');
+                      _aplicarFiltro();
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            color: Colors.white,
+            width: double.infinity,
+            child: FilterChip(
+              label: const Text('Solo con stock', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+              avatar: Icon(
+                _soloConStock ? Icons.inventory : Icons.inventory_outlined,
+                size: 16,
+                color: _soloConStock ? Colors.white : Colors.green[700],
+              ),
+              selected: _soloConStock,
+              selectedColor: Colors.green[700],
+              backgroundColor: Colors.grey[100],
+              showCheckmark: false,
+              labelStyle: TextStyle(color: _soloConStock ? Colors.white : AppColors.textPrimary),
+              onSelected: (sel) {
+                setState(() => _soloConStock = sel);
+                _aplicarFiltro();
+              },
             ),
           ),
           Expanded(child: _buildContent()),
         ],
       ),
+    );
+  }
+
+  Widget _buildFiltroMarca() {
+    return Autocomplete<String>(
+      initialValue: TextEditingValue(text: _marcaFiltro),
+      optionsBuilder: (TextEditingValue value) {
+        if (value.text.isEmpty) return const Iterable<String>.empty();
+        final q = normalizeText(value.text);
+        return _marcasDisponibles.where((m) => normalizeText(m).contains(q));
+      },
+      onSelected: (marca) {
+        setState(() => _marcaFiltro = marca);
+        _aplicarFiltro();
+      },
+      fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) {
+        return TextField(
+          controller: controller,
+          focusNode: focusNode,
+          decoration: InputDecoration(
+            labelText: 'Filtrar por marca',
+            hintText: 'Ej. BIALY...',
+            prefixIcon: const Icon(Icons.sell_outlined, size: 20),
+            border: const UnderlineInputBorder(),
+            isDense: true,
+          ),
+          onChanged: (text) {
+            _marcaFiltro = text;
+            _onSearchChanged(text);
+          },
+          onSubmitted: (_) => _aplicarFiltro(),
+        );
+      },
+      optionsViewBuilder: (context, onSelected, options) {
+        return Align(
+          alignment: Alignment.topLeft,
+          child: Material(
+            elevation: 4,
+            borderRadius: BorderRadius.circular(8),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 220, minWidth: 200),
+              child: ListView.builder(
+                padding: EdgeInsets.zero,
+                shrinkWrap: true,
+                itemCount: options.length,
+                itemBuilder: (context, index) {
+                  final marca = options.elementAt(index);
+                  return ListTile(
+                    dense: true,
+                    title: Text(marca, style: const TextStyle(fontSize: 13)),
+                    onTap: () => onSelected(marca),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -185,7 +330,7 @@ class _CatalogoPageState extends State<CatalogoPage> {
       );
     }
 
-    if (_productos.isEmpty) {
+    if (_productosFiltrados.isEmpty) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -193,20 +338,26 @@ class _CatalogoPageState extends State<CatalogoPage> {
             Icon(Icons.inventory_2_outlined, size: 80, color: Colors.grey[300]),
             const SizedBox(height: 16),
             Text(
-              _searchController.text.isEmpty ? 'No hay productos disponibles' : 'No se encontraron productos',
-              style: TextStyle(fontSize: 16, color: Colors.grey[500]),
+              _searchController.text.isEmpty
+                  ? (_productosTodos.isEmpty
+                      ? 'No hay productos disponibles. Conéctate a internet para cargarlos.'
+                      : 'No hay productos disponibles')
+                  : 'No se encontraron productos',
+              style: TextStyle(fontSize: 15, color: Colors.grey[500]),
+              textAlign: TextAlign.center,
             ),
           ],
         ),
       );
     }
 
+    final hayMas = _productosPaginados.length < _productosFiltrados.length;
+
     return RefreshIndicator(
       onRefresh: _loadProductos,
       color: AppColors.primaryColor,
       child: Column(
         children: [
-          // Contador
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Row(
@@ -214,11 +365,11 @@ class _CatalogoPageState extends State<CatalogoPage> {
                 Icon(Icons.inventory, size: 16, color: Colors.grey[600]),
                 const SizedBox(width: 8),
                 Text(
-                  '${_productos.length} producto${_productos.length != 1 ? 's' : ''}',
+                  'Mostrando ${_productosPaginados.length} de ${_productosFiltrados.length}',
                   style: TextStyle(fontSize: 13, color: Colors.grey[600], fontWeight: FontWeight.w500),
                 ),
                 const Spacer(),
-                if (_productos.any((p) => p.desCol.toUpperCase() == 'BIALY'))
+                if (_productosFiltrados.any((p) => p.desCol.toUpperCase() == 'BIALY'))
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
@@ -226,31 +377,26 @@ class _CatalogoPageState extends State<CatalogoPage> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
-                      'BIALY: ${_productos.where((p) => p.desCol.toUpperCase() == "BIALY").length}',
+                      'BIALY: ${_productosFiltrados.where((p) => p.desCol.toUpperCase() == "BIALY").length}',
                       style: TextStyle(fontSize: 11, color: bialyColor, fontWeight: FontWeight.bold),
                     ),
                   ),
               ],
             ),
           ),
-
-          // Grid
           Expanded(
-            child: GridView.builder(
+            child: ListView.builder(
               controller: _scrollController,
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                childAspectRatio: 0.68,
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-              ),
-              itemCount: _productos.length + (_hasMorePages ? 2 : 0),
+              itemCount: _productosPaginados.length + (hayMas ? 1 : 0),
               itemBuilder: (context, index) {
-                if (index >= _productos.length) {
-                  return const Center(child: CircularProgressIndicator(color: AppColors.primaryColor));
+                if (index >= _productosPaginados.length) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Center(child: CircularProgressIndicator(color: AppColors.primaryColor)),
+                  );
                 }
-                return _buildProductoCard(_productos[index]);
+                return _buildProductoRow(_productosPaginados[index]);
               },
             ),
           ),
@@ -259,267 +405,137 @@ class _CatalogoPageState extends State<CatalogoPage> {
     );
   }
 
-  Widget _buildProductoCard(ProductoModel producto) {
+  Widget _buildProductoRow(ProductoModel producto) {
     final esBialy = producto.desCol.toUpperCase() == 'BIALY';
 
     return Card(
-      elevation: esBialy ? 5 : 3,
+      margin: const EdgeInsets.only(bottom: 8),
+      elevation: esBialy ? 3 : 1,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: esBialy ? BorderSide(color: bialyColor, width: 2) : BorderSide.none,
+        borderRadius: BorderRadius.circular(12),
+        side: esBialy ? BorderSide(color: bialyColor, width: 1.5) : BorderSide.none,
       ),
       child: InkWell(
         onTap: () => _mostrarDetalleProducto(producto),
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            gradient: esBialy
-                ? LinearGradient(
-                    colors: [bialyColor.withValues(alpha: 0.05), Colors.white],
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                  )
-                : null,
-          ),
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              // Imagen
-              Center(
-                child: GestureDetector(
-                  onTap: () => _mostrarGaleria(producto),
-                  child: Container(
-                    height: 90,
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: AppColors.primaryColor.withValues(alpha: 0.05),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: esBialy ? bialyColor.withValues(alpha: 0.3) : Colors.transparent),
-                    ),
-                    child: Stack(
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(10),
-                          child: producto.imagen1Url.isNotEmpty
-                              ? Image.network(
-                                  producto.imagen1Url,
-                                  fit: BoxFit.cover,
-                                  width: double.infinity,
-                                  height: 90,
-                                  loadingBuilder: (context, child, loadingProgress) {
-                                    if (loadingProgress == null) return child;
-                                    return Center(
-                                      child: CircularProgressIndicator(
-                                        color: AppColors.primaryColor,
-                                        strokeWidth: 2,
-                                        value: loadingProgress.expectedTotalBytes != null
-                                            ? loadingProgress.cumulativeBytesLoaded / loadingProgress.expectedTotalBytes!
-                                            : null,
-                                      ),
-                                    );
-                                  },
-                                  errorBuilder: (context, error, stackTrace) {
-                                    return Center(
-                                      child: Icon(Icons.inventory_2, color: AppColors.primaryColor.withValues(alpha: 0.3), size: 50),
-                                    );
-                                  },
-                                )
-                              : Center(
-                                  child: Icon(Icons.inventory_2, color: AppColors.primaryColor.withValues(alpha: 0.3), size: 50),
-                                ),
-                        ),
-
-                        // Badge BIALY
-                        if (esBialy)
-                          Positioned(
-                            top: 6,
-                            left: 6,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: bialyColor,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: const Text(
-                                'BIALY',
-                                style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.white),
-                              ),
-                            ),
-                          ),
-
-                        // Badge stock
-                        Positioned(
-                          top: 6,
-                          right: 6,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: producto.tieneStock ? Colors.green.withValues(alpha: 0.8) : Colors.red.withValues(alpha: 0.8),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              producto.tieneStock ? 'DISP' : 'AGOT',
-                              style: TextStyle(
-                                fontSize: 9,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                        ),
-
-                        // Ícono galería
-                        if (producto.imagenesUrls.length > 1)
-                         // Badge stock - MÁS VISIBLE
-                            Positioned(
-                              top: 6,
-                              right: 6,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: producto.tieneStock
-                                      ? Colors.green.withValues(alpha: 0.9)
-                                      : Colors.red.withValues(alpha: 0.9),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      producto.tieneStock ? Icons.check : Icons.close,
-                                      size: 10,
-                                      color: Colors.white,
-                                    ),
-                                    const SizedBox(width: 3),
-                                    Text(
-                                      producto.tieneStock ? '${producto.stockAct}' : 'AGOT',
-                                      style: const TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.bold,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-
-              // Código
-              Text(
-                producto.coArt,
-                style: TextStyle(fontSize: 10, color: Colors.grey[500], fontWeight: FontWeight.w500),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              const SizedBox(height: 3),
-
-              // Descripción
-              Text(
-                producto.artDes,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                  color: esBialy ? bialyColor : AppColors.textPrimary,
-                  height: 1.2,
-                ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-              const Spacer(),
-
-              // Marca
-              if (producto.desCol.isNotEmpty)
-                Container(
-                  margin: const EdgeInsets.only(bottom: 4),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              // Thumbnail
+              GestureDetector(
+                onTap: () => _mostrarGaleria(producto),
+                child: Container(
+                  width: 56,
+                  height: 56,
                   decoration: BoxDecoration(
-                    color: esBialy ? bialyColor.withValues(alpha: 0.1) : Colors.blue.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(4),
+                    color: AppColors.primaryColor.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(8),
                   ),
-                  child: Text(
-                    producto.desCol,
-                    style: TextStyle(
-                      fontSize: 9,
-                      color: esBialy ? bialyColor : Colors.blue.shade700,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: producto.imagen1Url.isNotEmpty
+                        ? Image.network(
+                            producto.imagen1Url,
+                            fit: BoxFit.cover,
+                            width: 56,
+                            height: 56,
+                            errorBuilder: (context, error, stackTrace) => Icon(
+                              Icons.inventory_2,
+                              color: AppColors.primaryColor.withValues(alpha: 0.3),
+                              size: 28,
+                            ),
+                          )
+                        : Icon(
+                            Icons.inventory_2,
+                            color: AppColors.primaryColor.withValues(alpha: 0.3),
+                            size: 28,
+                          ),
                   ),
                 ),
+              ),
+              const SizedBox(width: 10),
 
-              // Precio y stock
-          // Precio y stock - DISEÑO MEJORADO
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  // Precio
-                  Flexible(
-                    child: Text(
-                      '\$${producto.precVta1.toStringAsFixed(2)}',
+              // Info
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      producto.artDes,
                       style: TextStyle(
-                        fontSize: 18,
+                        fontSize: 13.5,
                         fontWeight: FontWeight.bold,
-                        color: esBialy ? bialyColor : AppColors.primaryColor,
+                        color: esBialy ? bialyColor : AppColors.textPrimary,
                       ),
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
-                  ),
-
-                  // Stock mejorado
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: producto.tieneStock
-                          ? Colors.green.withValues(alpha: 0.1)
-                          : Colors.red.withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: producto.tieneStock
-                            ? Colors.green.withValues(alpha: 0.3)
-                            : Colors.red.withValues(alpha: 0.3),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                    const SizedBox(height: 3),
+                    Row(
                       children: [
-                        Icon(
-                          producto.tieneStock ? Icons.inventory : Icons.inventory_outlined,
-                          size: 12,
-                          color: producto.tieneStock ? Colors.green.shade700 : Colors.red.shade700,
-                        ),
-                        const SizedBox(width: 4),
                         Text(
-                          producto.tieneStock ? '${producto.stockAct}' : '0',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.bold,
-                            color: producto.tieneStock ? Colors.green.shade700 : Colors.red.shade700,
-                          ),
+                          producto.coArt,
+                          style: TextStyle(fontSize: 10.5, color: Colors.grey[500]),
                         ),
-                        Text(
-                          ' ${producto.uniVenta}',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
-                            color: producto.tieneStock ? Colors.green.shade700 : Colors.red.shade700,
+                        if (producto.desCol.isNotEmpty) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: esBialy ? bialyColor.withValues(alpha: 0.12) : Colors.blue.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              producto.desCol,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                                color: esBialy ? bialyColor : Colors.blue.shade700,
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+
+              // Precio + stock
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    '\$${producto.precVta1.toStringAsFixed(2)}',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                      color: esBialy ? bialyColor : AppColors.primaryColor,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: producto.tieneStock ? Colors.green.withValues(alpha: 0.1) : Colors.red.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      producto.tieneStock ? '${producto.stockAct} ${producto.uniVenta}' : 'AGOT',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: producto.tieneStock ? Colors.green.shade700 : Colors.red.shade700,
+                      ),
                     ),
                   ),
                 ],
               ),
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right, size: 20, color: Colors.grey[400]),
             ],
           ),
         ),
@@ -528,23 +544,13 @@ class _CatalogoPageState extends State<CatalogoPage> {
   }
 
   void _mostrarGaleria(ProductoModel producto) {
-    print('=== DEBUG IMÁGENES ===');
-    print('imagen1 crudo: "${producto.imagen1}"');
-    print('imagen2 crudo: "${producto.imagen2}"');
-    print('imagen1Url: "${producto.imagen1Url}"');
-    print('imagen2Url: "${producto.imagen2Url}"');
-    print('imagenesUrls: ${producto.imagenesUrls}');
-    print('=======================');
-
     final imagenes = producto.imagenesUrls;
-
     if (imagenes.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('No hay imágenes disponibles')),
       );
       return;
     }
-
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -579,7 +585,6 @@ class _CatalogoPageState extends State<CatalogoPage> {
                 controller: scrollController,
                 padding: const EdgeInsets.all(24),
                 children: [
-                  // Indicador de arrastre
                   Center(
                     child: Container(
                       width: 40,
@@ -591,8 +596,6 @@ class _CatalogoPageState extends State<CatalogoPage> {
                     ),
                   ),
                   const SizedBox(height: 20),
-
-                  // Badge BIALY
                   if (esBialy)
                     Container(
                       margin: const EdgeInsets.only(bottom: 16),
@@ -608,17 +611,11 @@ class _CatalogoPageState extends State<CatalogoPage> {
                           SizedBox(width: 8),
                           Text(
                             'PRODUCTO DESTACADO BIALY',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                           ),
                         ],
                       ),
                     ),
-
-                  // Título
                   Text(
                     producto.artDes,
                     style: TextStyle(
@@ -629,8 +626,6 @@ class _CatalogoPageState extends State<CatalogoPage> {
                     ),
                   ),
                   const SizedBox(height: 8),
-
-                  // Código y marca
                   Row(
                     children: [
                       Container(
@@ -641,11 +636,7 @@ class _CatalogoPageState extends State<CatalogoPage> {
                         ),
                         child: Text(
                           producto.coArt,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.primaryColor,
-                          ),
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.primaryColor),
                         ),
                       ),
                       if (producto.desCol.isNotEmpty) ...[
@@ -671,12 +662,8 @@ class _CatalogoPageState extends State<CatalogoPage> {
                   const SizedBox(height: 20),
                   const Divider(),
                   const SizedBox(height: 20),
-
-                  // Sección de precios
                   _buildPreciosSection(producto),
                   const SizedBox(height: 24),
-
-                  // Información del producto
                   _buildDetailCard(producto),
                   const SizedBox(height: 20),
                 ],
@@ -688,7 +675,6 @@ class _CatalogoPageState extends State<CatalogoPage> {
     );
   }
 
-  // ─── Card de detalles con íconos ───
   Widget _buildDetailCard(ProductoModel producto) {
     return Container(
       padding: const EdgeInsets.all(16),
@@ -708,17 +694,13 @@ class _CatalogoPageState extends State<CatalogoPage> {
             'Stock',
             producto.tieneStock ? '${producto.stockAct} ${producto.uniVenta}' : 'Agotado',
           ),
-          //_buildDetailRow(Icons.local_shipping_outlined, 'Proveedor', producto.proveedor),
-        //  _buildDetailRow(Icons.shopping_cart_outlined, 'Última compra', producto.ultimaCompra),
           _buildDetailRow(Icons.point_of_sale_outlined, 'Última venta', producto.ultimaVenta),
           _buildDetailRow(Icons.receipt_outlined, 'Tipo de impuesto', producto.tipoImpuestoDesc),
-       //   _buildDetailRow(Icons.update_outlined, 'Última modificación', producto.ultimaModificacion),
         ],
       ),
     );
   }
 
-  // ─── Fila de detalle con ícono ───
   Widget _buildDetailRow(IconData icon, String label, String value) {
     if (value.isEmpty) return const SizedBox.shrink();
     return Padding(
@@ -740,15 +722,9 @@ class _CatalogoPageState extends State<CatalogoPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  label,
-                  style: TextStyle(fontSize: 11, color: Colors.grey[500]),
-                ),
+                Text(label, style: TextStyle(fontSize: 11, color: Colors.grey[500])),
                 const SizedBox(height: 2),
-                Text(
-                  value,
-                  style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 14),
-                ),
+                Text(value, style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 14)),
               ],
             ),
           ),
@@ -802,8 +778,7 @@ class _CatalogoPageState extends State<CatalogoPage> {
           children: [
             Text(label, style: TextStyle(fontSize: 11, color: Colors.grey[500])),
             const SizedBox(height: 4),
-            Text('\$${precio.toStringAsFixed(2)}',
-                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+            Text('\$${precio.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
           ],
         ),
       ),
@@ -874,8 +849,7 @@ class _GaleriaPageState extends State<_GaleriaPage> {
                       CircularProgressIndicator(
                         color: Colors.white,
                         value: loadingProgress.expectedTotalBytes != null
-                            ? loadingProgress.cumulativeBytesLoaded /
-                                loadingProgress.expectedTotalBytes!
+                            ? loadingProgress.cumulativeBytesLoaded / loadingProgress.expectedTotalBytes!
                             : null,
                       ),
                       const SizedBox(height: 16),
@@ -884,15 +858,12 @@ class _GaleriaPageState extends State<_GaleriaPage> {
                   );
                 },
                 errorBuilder: (context, error, stackTrace) {
-                  print('❌ Error cargando imagen: $error');
-                  print('URL: ${widget.imagenes[index]}');
                   return Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(Icons.broken_image, size: 80, color: Colors.grey[600]),
                       const SizedBox(height: 16),
-                      Text('No se pudo cargar la imagen',
-                          style: TextStyle(color: Colors.grey[400])),
+                      Text('No se pudo cargar la imagen', style: TextStyle(color: Colors.grey[400])),
                       const SizedBox(height: 8),
                       Text(
                         'Imagen ${index + 1} de ${widget.imagenes.length}',

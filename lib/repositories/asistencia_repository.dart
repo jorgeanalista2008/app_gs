@@ -1,5 +1,8 @@
 import 'dart:convert';
+import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
+import '../core/env.dart';
+import '../services/connectivity_service.dart';
 import '../services/database_helper.dart';
 import '../services/auth_service.dart';
 import '../services/sync_queue_service.dart';
@@ -27,6 +30,33 @@ class AsistenciaDia {
     if (!tieneEntrada) return TipoAsistencia.entrada;
     if (!tieneSalida) return TipoAsistencia.salida;
     return null;
+  }
+}
+
+/// Una jornada completa (entrada + salida del mismo `local_day`), para
+/// mostrar el historial agrupado por día en vez de marcas sueltas.
+class JornadaDia {
+  final String localDay;
+  final Map<String, dynamic>? entrada;
+  final Map<String, dynamic>? salida;
+
+  const JornadaDia({required this.localDay, this.entrada, this.salida});
+
+  bool get tieneEntrada => entrada != null;
+  bool get tieneSalida => salida != null;
+
+  Duration? get duracion {
+    final e = DateTime.tryParse(entrada?['recorded_at']?.toString() ?? '');
+    final s = DateTime.tryParse(salida?['recorded_at']?.toString() ?? '');
+    if (e == null || s == null) return null;
+    final d = s.difference(e);
+    return d.isNegative ? null : d;
+  }
+
+  String get duracionTexto {
+    final d = duracion;
+    if (d == null) return tieneSalida ? '—' : 'En curso';
+    return '${d.inHours}h ${d.inMinutes % 60}m';
   }
 }
 
@@ -193,7 +223,7 @@ class AsistenciaRepository {
   }
 
   /// Historial local para que el vendedor revise sus jornadas.
-  Future<List<Map<String, dynamic>>> getHistorial({int dias = 30}) async {
+  Future<List<Map<String, dynamic>>> getHistorial({int dias = 180}) async {
     try {
       final db = await _db.database;
       final desde = _localDay(
@@ -209,5 +239,119 @@ class AsistenciaRepository {
       print('❌ [Asistencia] Error leyendo historial: $e');
       return [];
     }
+  }
+
+  /// Descarga el historial de asistencia del servidor y lo mezcla con el
+  /// local — sin esto, el historial se pierde para siempre si el
+  /// dispositivo se resetea o se reinstala la app (hasta ahora solo se
+  /// subían marcas, nunca se bajaban). Dedupe por `server_id`: si ya existe
+  /// localmente, se ignora; si no, se inserta como ya sincronizada.
+  ///
+  /// Endpoint real: `POST /salesperson/auth/attendance/history` (agregado
+  /// en gsolsumed_backend esta sesión, verificado contra el backend real
+  /// corriendo localmente — response: lista de
+  /// `{id, user_id, user_name, type, recorded_at, latitude, longitude, device_id}`,
+  /// ordenada `recorded_at DESC`).
+  Future<int> descargarHistorialDesdeServidor({int dias = 180}) async {
+    if (!await ConnectivityService.instance.isConnected()) return 0;
+    final userId = _auth.userId;
+    if (userId == null) return 0;
+
+    final userLocal = await _db.getUsuario(userId);
+    final email = userLocal?['username'];
+    final password = userLocal?['password'];
+    if (email == null || password == null) return 0;
+
+    try {
+      final dateFrom = DateTime.now().toUtc().subtract(Duration(days: dias));
+      final uri = Uri.parse('${Env.apiBaseUrl}/salesperson/auth/attendance/history');
+      final response = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'email': email,
+              'password': password,
+              'date_from': dateFrom.toIso8601String().substring(0, 10),
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        print('⚠️ [Asistencia] historial servidor status ${response.statusCode}: ${response.body}');
+        return 0;
+      }
+
+      final decoded = jsonDecode(response.body);
+      final List registros = decoded is List
+          ? decoded
+          : (decoded is Map && decoded['data'] is List ? decoded['data'] as List : const []);
+      if (registros.isEmpty) return 0;
+
+      final db = await _db.database;
+      int nuevos = 0;
+      for (final r in registros) {
+        if (r is! Map) continue;
+        final serverId = r['id']?.toString();
+        if (serverId == null) continue;
+
+        final existente = await db.query('asistencia', where: 'server_id = ?', whereArgs: [serverId], limit: 1);
+        if (existente.isNotEmpty) continue;
+
+        final tipoRaw = (r['type'] ?? r['tipo'])?.toString().toUpperCase();
+        if (tipoRaw != 'ENTRADA' && tipoRaw != 'SALIDA') continue;
+        final recordedAt = (r['recorded_at'] ?? r['recordedAt'])?.toString();
+        if (recordedAt == null) continue;
+        final recordedDt = DateTime.tryParse(recordedAt);
+        if (recordedDt == null) continue;
+
+        final lat = _toDouble(r['latitude'] ?? r['lat']);
+        final lng = _toDouble(r['longitude'] ?? r['lng']);
+
+        await db.insert('asistencia', {
+          'id': _uuid.v4(),
+          'user_id': userId,
+          'tipo': tipoRaw,
+          'recorded_at': recordedDt.toUtc().toIso8601String(),
+          'local_day': _localDay(recordedDt.toUtc()),
+          'lat': lat,
+          'lng': lng,
+          'sincronizado': 1,
+          'server_id': serverId,
+          'created_at': DateTime.now().toUtc().toIso8601String(),
+        });
+        nuevos++;
+      }
+      if (nuevos > 0) print('✅ [Asistencia] $nuevos marcas importadas del historial del servidor');
+      return nuevos;
+    } catch (e) {
+      print('❌ [Asistencia] error descargando historial del servidor: $e');
+      return 0;
+    }
+  }
+
+  double? _toDouble(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString());
+  }
+
+  /// Historial agrupado por día — una `JornadaDia` por `local_day` en vez
+  /// de filas sueltas de entrada/salida, para mostrar el par junto con su
+  /// duración en la UI.
+  Future<List<JornadaDia>> getHistorialAgrupado({int dias = 180}) async {
+    final filas = await getHistorial(dias: dias);
+    final porDia = <String, JornadaDia>{};
+    for (final fila in filas) {
+      final dia = fila['local_day'].toString();
+      final actual = porDia[dia] ?? JornadaDia(localDay: dia);
+      porDia[dia] = JornadaDia(
+        localDay: dia,
+        entrada: fila['tipo'] == 'ENTRADA' ? fila : actual.entrada,
+        salida: fila['tipo'] == 'SALIDA' ? fila : actual.salida,
+      );
+    }
+    final lista = porDia.values.toList()
+      ..sort((a, b) => b.localDay.compareTo(a.localDay));
+    return lista;
   }
 }

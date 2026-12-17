@@ -9,6 +9,7 @@ import '../pages/crear_pregunta_page.dart';
 import '../pages/asistencia_page.dart';
 import '../pages/tasas_cambio_page.dart';
 import '../pages/lista_precios_page.dart';
+import '../pages/reporte_cancelaciones_page.dart';
 
 class AppDrawer extends StatelessWidget {
   final String userName;
@@ -134,6 +135,21 @@ class AppDrawer extends StatelessWidget {
                 Navigator.push(
                   context,
                   MaterialPageRoute(builder: (context) => const VisitasPage()),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.event_busy_rounded, color: Colors.redAccent),
+              title: const Text('Cancelaciones'),
+              subtitle: const Text(
+                'Motivos de visitas no realizadas',
+                style: TextStyle(fontSize: 11),
+              ),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (context) => const ReporteCancelacionesPage()),
                 );
               },
             ),

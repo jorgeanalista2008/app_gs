@@ -20,7 +20,8 @@ class Env {
     //defaultValue: 'http://192.168.0.205:3000',
   );
 
-  /// Token público de acceso de Mapbox para Grupo Solsumed
+  /// Token público de acceso de Mapbox para Grupo Solsumed.
+  /// Pasar siempre vía --dart-define=MAPBOX_ACCESS_TOKEN=... — nunca hardcodear acá.
   static const String mapboxAccessToken = String.fromEnvironment(
     'MAPBOX_ACCESS_TOKEN',
     defaultValue: '',

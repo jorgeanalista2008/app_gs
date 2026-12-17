@@ -37,8 +37,41 @@ class _BusquedaGlobalPageState extends State<BusquedaGlobalPage> {
     _debounce = Timer(const Duration(milliseconds: 300), () => _buscar(value));
   }
 
+  /// Minúsculas + sin acentos/ñ, igual que `clientes_page.dart`, para que
+  /// "jose" encuentre "José" y "nuñez" encuentre "Nunez" o viceversa.
+  String _norm(String s) {
+    var t = s.toLowerCase();
+    const from = 'áéíóúñü';
+    const to = 'aeiounu';
+    for (var i = 0; i < from.length; i++) {
+      t = t.replaceAll(from[i], to[i]);
+    }
+    return t;
+  }
+
+  /// Misma normalización aplicada en SQL sobre una columna, para comparar
+  /// contra el query ya normalizado sin traer toda la tabla a Dart.
+  ///
+  /// `lower()` de SQLite (sin extensión ICU) solo baja casa ASCII — una
+  /// mayúscula acentuada como 'Ñ'/'É' queda intacta, así que hay que cubrir
+  /// también esos pares explícitamente o nombres en MAYÚSCULAS (comunes en
+  /// esta base) no matchean una búsqueda en minúsculas sin tilde.
+  String _sqlNorm(String column) {
+    var expr = 'lower($column)';
+    const pairs = [
+      ['á', 'a'], ['é', 'e'], ['í', 'i'], ['ó', 'o'], ['ú', 'u'],
+      ['ñ', 'n'], ['ü', 'u'],
+      ['Á', 'a'], ['É', 'e'], ['Í', 'i'], ['Ó', 'o'], ['Ú', 'u'],
+      ['Ñ', 'n'], ['Ü', 'u'],
+    ];
+    for (final p in pairs) {
+      expr = "replace($expr, '${p[0]}', '${p[1]}')";
+    }
+    return expr;
+  }
+
   Future<void> _buscar(String raw) async {
-    final q = raw.trim().toLowerCase();
+    final q = _norm(raw.trim());
     if (q.isEmpty) {
       setState(() {
         _clientes = [];
@@ -51,12 +84,20 @@ class _BusquedaGlobalPageState extends State<BusquedaGlobalPage> {
     final db = await _db.database;
     final like = '%$q%';
 
+    final nameN = _sqlNorm('name');
+    final taxIdN = _sqlNorm('tax_id');
+    final telefonoN = _sqlNorm('telefono');
+    final codeN = _sqlNorm('code_client_profit');
+    final direccionN = _sqlNorm('direccion');
+    final customerNameN = _sqlNorm('customer_name');
+    final notesN = _sqlNorm('notes');
+
     final clientesRows = await db.rawQuery(
       '''SELECT id, name, tax_id, telefono, direccion, code_client_profit
          FROM clientes
          WHERE is_prospect = 0 AND (
-           lower(name) LIKE ? OR lower(tax_id) LIKE ? OR lower(telefono) LIKE ?
-           OR lower(code_client_profit) LIKE ? OR lower(direccion) LIKE ?
+           $nameN LIKE ? OR $taxIdN LIKE ? OR $telefonoN LIKE ?
+           OR $codeN LIKE ? OR $direccionN LIKE ?
          )
          ORDER BY name ASC LIMIT 30''',
       [like, like, like, like, like],
@@ -66,8 +107,8 @@ class _BusquedaGlobalPageState extends State<BusquedaGlobalPage> {
       '''SELECT id, name, tax_id, telefono, direccion
          FROM clientes
          WHERE is_prospect = 1 AND (
-           lower(name) LIKE ? OR lower(tax_id) LIKE ? OR lower(telefono) LIKE ?
-           OR lower(direccion) LIKE ?
+           $nameN LIKE ? OR $taxIdN LIKE ? OR $telefonoN LIKE ?
+           OR $direccionN LIKE ?
          )
          ORDER BY updated_at DESC LIMIT 30''',
       [like, like, like, like],
@@ -76,7 +117,7 @@ class _BusquedaGlobalPageState extends State<BusquedaGlobalPage> {
     final visitasRows = await db.rawQuery(
       '''SELECT id, customer_id, customer_name, visit_date_from, notes, status, priority
          FROM visitas
-         WHERE lower(customer_name) LIKE ? OR lower(notes) LIKE ?
+         WHERE $customerNameN LIKE ? OR $notesN LIKE ?
          ORDER BY visit_date_from DESC LIMIT 30''',
       [like, like],
     );

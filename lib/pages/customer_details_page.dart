@@ -5,6 +5,9 @@ import '../models/cliente_model.dart';
 import '../models/customer_analytics_model.dart';
 import '../services/customer_analytics_service.dart';
 import '../services/auth_service.dart';
+import '../models/top_producto_model.dart';
+import '../repositories/customer_products_repository.dart';
+import '../core/text_normalize.dart';
 import '../molecules/customer_dashboard_card.dart';
 import '../molecules/customer_stats_card.dart';
 import '../molecules/customer_churn_indicator.dart';
@@ -18,6 +21,8 @@ class CustomerDetailsPage extends StatefulWidget {
   @override
   State<CustomerDetailsPage> createState() => _CustomerDetailsPageState();
 }
+
+enum _FiltroCompra { todos, comprados, noComprados }
 
 class _CustomerDetailsPageState extends State<CustomerDetailsPage>
     with SingleTickerProviderStateMixin {
@@ -45,10 +50,13 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
   String _selectedPeriod = 'all';
 
   // Productos state
-  List<Map<String, dynamic>>? _topProducts;
-  List<Map<String, dynamic>>? _suggestedProducts;
+  final CustomerProductsRepository _productsRepo = CustomerProductsRepository();
+  List<TopProductoModel>? _topProducts;
+  List<TopProductoModel>? _suggestedProducts;
   bool _loadingProducts = false;
   String? _errorProducts;
+  final Set<String> _marcasSeleccionadas = {};
+  _FiltroCompra _filtroCompra = _FiltroCompra.todos;
 
   @override
   void initState() {
@@ -267,32 +275,14 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
     });
 
     try {
-      final user = AuthService.instance.currentUser;
-      final email = user?['username']?.toString() ?? '';
-      final password = user?['password']?.toString() ?? '';
-
-      if (email.isEmpty || password.isEmpty) {
-        throw Exception('Credenciales no disponibles');
-      }
-
-      final results = await Future.wait([
-        _analyticsService.getTopProducts(
-          customerId: widget.cliente.id,
-          email: email,
-          password: password,
-          limit: 10,
-        ),
-        _analyticsService.getSuggestedProducts(
-          customerId: widget.cliente.id,
-          email: email,
-          password: password,
-        ),
-      ]);
-
+      // 1. Pintar de inmediato lo que ya hay en caché local — funciona
+      // offline, no espera a la API.
+      final top = await _productsRepo.getCachedTopProducts(widget.cliente.id);
+      final sug = await _productsRepo.getCachedSuggestedProducts(widget.cliente.id);
       if (mounted) {
         setState(() {
-          _topProducts = results[0];
-          _suggestedProducts = results[1];
+          _topProducts = top;
+          _suggestedProducts = sug;
           _loadingProducts = false;
         });
       }
@@ -303,7 +293,48 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
           _loadingProducts = false;
         });
       }
+      return;
     }
+
+    // 2. Sincronizar con la API si hay conexión, y refrescar la caché +
+    // la lista cuando termine. Un fallo acá no debe tapar lo ya pintado.
+    try {
+      final user = AuthService.instance.currentUser;
+      final email = user?['username']?.toString() ?? '';
+      final password = user?['password']?.toString() ?? '';
+      if (email.isEmpty || password.isEmpty) return;
+
+      final actualizado = await _productsRepo.sincronizarProductosCliente(
+        customerId: widget.cliente.id,
+        email: email,
+        password: password,
+      );
+      if (actualizado && mounted) {
+        final top = await _productsRepo.getCachedTopProducts(widget.cliente.id);
+        final sug = await _productsRepo.getCachedSuggestedProducts(widget.cliente.id);
+        setState(() {
+          _topProducts = top;
+          _suggestedProducts = sug;
+        });
+      }
+    } catch (e) {
+      print('⚠️ [CustomerDetailsPage] error sincronizando productos: $e');
+    }
+  }
+
+  List<String> get _marcasDisponibles {
+    final marcas = <String>{};
+    for (final p in [...?_topProducts, ...?_suggestedProducts]) {
+      if (p.marca.isNotEmpty) marcas.add(p.marca);
+    }
+    final lista = marcas.toList()..sort();
+    return lista;
+  }
+
+  bool _pasaFiltroMarca(TopProductoModel p) {
+    if (_marcasSeleccionadas.isEmpty) return true;
+    if (p.marca.isEmpty) return true; // no ocultar productos sin marca conocida
+    return _marcasSeleccionadas.any((m) => normalizeText(m) == normalizeText(p.marca));
   }
 
   String _formatCurrency(dynamic value) {
@@ -961,10 +992,12 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
       );
     }
 
-    final hasTop = _topProducts != null && _topProducts!.isNotEmpty;
-    final hasSug = _suggestedProducts != null && _suggestedProducts!.isNotEmpty;
+    final topFiltrado = (_topProducts ?? []).where(_pasaFiltroMarca).toList();
+    final sugFiltrado = (_suggestedProducts ?? []).where(_pasaFiltroMarca).toList();
+    final hasTop = _filtroCompra != _FiltroCompra.noComprados && topFiltrado.isNotEmpty;
+    final hasSug = _filtroCompra != _FiltroCompra.comprados && sugFiltrado.isNotEmpty;
 
-    if (!hasTop && !hasSug) {
+    if ((_topProducts?.isEmpty ?? true) && (_suggestedProducts?.isEmpty ?? true)) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -981,16 +1014,100 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
     }
 
     return ListView(
-      padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
-        if (hasTop) _buildTopProductsCard(),
-        if (hasSug) _buildSuggestedProductsCard(),
+        _buildFiltrosProductos(),
+        if (!hasTop && !hasSug)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 40),
+            child: Center(
+              child: Text(
+                'Ningún producto coincide con los filtros aplicados',
+                style: TextStyle(color: Colors.grey[600]),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ),
+        if (hasTop) _buildTopProductsCard(topFiltrado),
+        if (hasSug) _buildSuggestedProductsCard(sugFiltrado),
         const SizedBox(height: 20),
       ],
     );
   }
 
-  Widget _buildTopProductsCard() {
+  Widget _buildFiltrosProductos() {
+    final marcas = _marcasDisponibles;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: SegmentedButton<_FiltroCompra>(
+                  segments: const [
+                    ButtonSegment(value: _FiltroCompra.todos, label: Text('Todos', style: TextStyle(fontSize: 11))),
+                    ButtonSegment(value: _FiltroCompra.comprados, label: Text('Comprados', style: TextStyle(fontSize: 11))),
+                    ButtonSegment(value: _FiltroCompra.noComprados, label: Text('No comprados', style: TextStyle(fontSize: 11))),
+                  ],
+                  selected: {_filtroCompra},
+                  onSelectionChanged: (s) => setState(() => _filtroCompra = s.first),
+                ),
+              ),
+            ],
+          ),
+          if (marcas.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: marcas.map((marca) {
+                final selected = _marcasSeleccionadas.contains(marca);
+                return FilterChip(
+                  label: Text(marca, style: const TextStyle(fontSize: 11.5)),
+                  selected: selected,
+                  showCheckmark: false,
+                  selectedColor: AppColors.primaryColor.withValues(alpha: 0.15),
+                  onSelected: (sel) {
+                    setState(() {
+                      if (sel) {
+                        _marcasSeleccionadas.add(marca);
+                      } else {
+                        _marcasSeleccionadas.remove(marca);
+                      }
+                    });
+                  },
+                );
+              }).toList(),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Colors.amber.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.info_outline, size: 14, color: Colors.amber[800]),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '"No comprados" son productos populares en la zona del cliente que no ha comprado — no es el catálogo completo filtrado por nunca-comprado.',
+                    style: TextStyle(fontSize: 10.5, color: Colors.amber[900]),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopProductsCard(List<TopProductoModel> productos) {
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       elevation: 2,
@@ -1017,10 +1134,10 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
             ListView.separated(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              itemCount: _topProducts!.length,
+              itemCount: productos.length,
               separatorBuilder: (_, __) => const Divider(height: 16),
               itemBuilder: (context, index) {
-                final p = _topProducts![index];
+                final p = productos[index];
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1043,7 +1160,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            p['articulo'] ?? p['co_art'] ?? 'Producto',
+                            p.articulo,
                             style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w600,
@@ -1051,10 +1168,9 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          if (p['marca'] != null &&
-                              p['marca'].toString().isNotEmpty)
+                          if (p.marca.isNotEmpty)
                             Text(
-                              'Marca: ${p['marca']}',
+                              'Marca: ${p.marca}',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: Colors.grey[600],
@@ -1068,7 +1184,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         Text(
-                          _formatCurrency(p['total_usd']),
+                          _formatCurrency(p.totalUsd),
                           style: const TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.bold,
@@ -1076,7 +1192,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                           ),
                         ),
                         Text(
-                          '${p['unidades'] ?? 0} unds (${p['num_facturas'] ?? 0} fac)',
+                          '${p.unidades} unds (${p.numFacturas} fac)',
                           style: TextStyle(
                             fontSize: 11,
                             color: Colors.grey[600],
@@ -1094,7 +1210,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
     );
   }
 
-  Widget _buildSuggestedProductsCard() {
+  Widget _buildSuggestedProductsCard(List<TopProductoModel> productos) {
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       elevation: 2,
@@ -1127,10 +1243,10 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
             ListView.separated(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              itemCount: _suggestedProducts!.length,
+              itemCount: productos.length,
               separatorBuilder: (_, __) => const Divider(height: 16),
               itemBuilder: (context, index) {
-                final p = _suggestedProducts![index];
+                final p = productos[index];
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1142,7 +1258,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            p['articulo'] ?? p['co_art'] ?? 'Producto',
+                            p.articulo,
                             style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w600,
@@ -1151,7 +1267,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                             overflow: TextOverflow.ellipsis,
                           ),
                           Text(
-                            'Comprado por ${p['clientes_compran'] ?? 0} clientes (${p['unidades_zona'] ?? 0} unds en zona)',
+                            'Comprado por ${p.clientesCompran} clientes (${p.unidadesZona} unds en zona)',
                             style: TextStyle(
                               fontSize: 11,
                               color: Colors.grey[600],
@@ -1162,7 +1278,7 @@ class _CustomerDetailsPageState extends State<CustomerDetailsPage>
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      _formatCurrency(p['precio_promedio_usd']),
+                      _formatCurrency(p.precioPromedioUsd),
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.bold,

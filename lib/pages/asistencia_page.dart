@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../core/app_colors.dart';
 import '../repositories/asistencia_repository.dart';
 
@@ -14,7 +15,7 @@ class _AsistenciaPageState extends State<AsistenciaPage> {
   final AsistenciaRepository _repo = AsistenciaRepository.instance;
 
   AsistenciaDia _hoy = const AsistenciaDia();
-  List<Map<String, dynamic>> _historial = [];
+  List<JornadaDia> _jornadas = [];
   bool _isLoading = true;
   bool _isMarcando = false;
 
@@ -26,14 +27,49 @@ class _AsistenciaPageState extends State<AsistenciaPage> {
 
   Future<void> _cargar() async {
     setState(() => _isLoading = true);
+    // 1. Pintar de inmediato lo que ya hay local.
     final hoy = await _repo.getHoy();
-    final historial = await _repo.getHistorial();
-    if (!mounted) return;
-    setState(() {
-      _hoy = hoy;
-      _historial = historial;
-      _isLoading = false;
-    });
+    final jornadas = await _repo.getHistorialAgrupado();
+    if (mounted) {
+      setState(() {
+        _hoy = hoy;
+        _jornadas = jornadas;
+        _isLoading = false;
+      });
+    }
+
+    // 2. Traer del servidor lo que falte localmente (ej. tras reinstalar o
+    // cambiar de dispositivo) y refrescar si llegó algo nuevo.
+    try {
+      final nuevos = await _repo.descargarHistorialDesdeServidor();
+      if (nuevos > 0 && mounted) {
+        final hoyActualizado = await _repo.getHoy();
+        final jornadasActualizadas = await _repo.getHistorialAgrupado();
+        setState(() {
+          _hoy = hoyActualizado;
+          _jornadas = jornadasActualizadas;
+        });
+      }
+    } catch (e) {
+      print('⚠️ [AsistenciaPage] error sincronizando historial: $e');
+    }
+  }
+
+  Future<void> _abrirEnMaps(double lat, double lng) async {
+    final uri = Uri.parse('https://www.google.com/maps/search/?api=1&query=$lat,$lng');
+    try {
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      } else {
+        await launchUrl(uri, mode: LaunchMode.platformDefault);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo abrir el mapa: $e')),
+        );
+      }
+    }
   }
 
   Future<void> _marcar(TipoAsistencia tipo) async {
@@ -83,7 +119,7 @@ class _AsistenciaPageState extends State<AsistenciaPage> {
                   _buildBotonMarcar(),
                   const SizedBox(height: 28),
                   Text(
-                    'Últimos 30 días',
+                    'Historial de jornadas',
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.bold,
@@ -91,7 +127,7 @@ class _AsistenciaPageState extends State<AsistenciaPage> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  if (_historial.isEmpty)
+                  if (_jornadas.isEmpty)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 32),
                       child: Center(
@@ -102,7 +138,7 @@ class _AsistenciaPageState extends State<AsistenciaPage> {
                       ),
                     )
                   else
-                    ..._historial.map(_buildHistorialItem),
+                    ..._jornadas.map(_buildJornadaCard),
                 ],
               ),
             ),
@@ -237,45 +273,123 @@ class _AsistenciaPageState extends State<AsistenciaPage> {
     );
   }
 
-  Widget _buildHistorialItem(Map<String, dynamic> marca) {
-    final esEntrada = marca['tipo'] == 'ENTRADA';
-    final fecha = DateTime.tryParse(marca['recorded_at']?.toString() ?? '');
-    final pendiente = marca['sincronizado'] == 0;
+  Widget _buildJornadaCard(JornadaDia jornada) {
+    final fecha = DateTime.tryParse(jornada.localDay);
+    final completa = jornada.tieneEntrada && jornada.tieneSalida;
 
     return Card(
-      margin: const EdgeInsets.only(bottom: 8),
+      margin: const EdgeInsets.only(bottom: 10),
       elevation: 0,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(12),
         side: BorderSide(color: Colors.grey[200]!),
       ),
-      child: ListTile(
-        dense: true,
-        leading: CircleAvatar(
-          radius: 18,
-          backgroundColor: (esEntrada ? AppColors.primaryColor : AppColors.secondaryColor)
-              .withValues(alpha: 0.12),
-          child: Icon(
-            esEntrada ? Icons.login : Icons.logout,
-            size: 17,
-            color: esEntrada ? AppColors.primaryColor : AppColors.secondaryColor,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    fecha != null
+                        ? DateFormat("EEEE d 'de' MMM", 'es').format(fecha)
+                        : jornada.localDay,
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: (completa ? Colors.green : Colors.orange).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    jornada.duracionTexto,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: completa ? Colors.green[700] : Colors.orange[800],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(child: _marcaHistorialTile(jornada.entrada, 'Entrada', Icons.login, AppColors.primaryColor)),
+                Container(width: 1, height: 44, color: Colors.grey[200]),
+                Expanded(child: _marcaHistorialTile(jornada.salida, 'Salida', Icons.logout, AppColors.secondaryColor)),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _marcaHistorialTile(Map<String, dynamic>? marca, String label, IconData icon, Color color) {
+    if (marca == null) {
+      return Padding(
+        padding: const EdgeInsets.only(left: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 16, color: Colors.grey[350]),
+            const SizedBox(height: 4),
+            Text(label, style: TextStyle(fontSize: 11, color: Colors.grey[400])),
+            Text('--:--', style: TextStyle(fontSize: 13, color: Colors.grey[400])),
+          ],
+        ),
+      );
+    }
+
+    final fecha = DateTime.tryParse(marca['recorded_at']?.toString() ?? '');
+    final pendiente = marca['sincronizado'] == 0;
+    final lat = (marca['lat'] as num?)?.toDouble();
+    final lng = (marca['lng'] as num?)?.toDouble();
+
+    return Padding(
+      padding: const EdgeInsets.only(left: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 16, color: color),
+              const SizedBox(width: 4),
+              Text(label, style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+              const Spacer(),
+              Icon(
+                pendiente ? Icons.cloud_upload_outlined : Icons.cloud_done_outlined,
+                size: 14,
+                color: pendiente ? Colors.orange[600] : Colors.green[600],
+              ),
+            ],
           ),
-        ),
-        title: Text(
-          esEntrada ? 'Entrada' : 'Salida',
-          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-        ),
-        subtitle: Text(
-          fecha != null
-              ? DateFormat('dd/MM/yyyy · hh:mm a').format(fecha.toLocal())
-              : '',
-          style: const TextStyle(fontSize: 12),
-        ),
-        trailing: pendiente
-            ? Icon(Icons.cloud_upload_outlined,
-                size: 18, color: Colors.orange[600])
-            : Icon(Icons.cloud_done_outlined,
-                size: 18, color: Colors.green[600]),
+          const SizedBox(height: 2),
+          Text(
+            fecha != null ? DateFormat('hh:mm a').format(fecha.toLocal()) : '--:--',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+          ),
+          if (lat != null && lng != null && (lat != 0 || lng != 0))
+            GestureDetector(
+              onTap: () => _abrirEnMaps(lat, lng),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.map_outlined, size: 11, color: Colors.grey[500]),
+                  const SizedBox(width: 2),
+                  Text(
+                    '${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)}',
+                    style: TextStyle(fontSize: 9.5, color: Colors.grey[500]),
+                  ),
+                ],
+              ),
+            ),
+        ],
       ),
     );
   }

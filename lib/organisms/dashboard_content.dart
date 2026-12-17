@@ -8,6 +8,7 @@ import '../services/database_helper.dart';
 import '../services/auth_service.dart';
 import '../services/connectivity_service.dart';
 import '../repositories/cliente_repository.dart';
+import '../pages/visitas_page.dart';
 
 import 'dart:async';
 import '../services/sync_service.dart';
@@ -201,8 +202,11 @@ class _DashboardContentState extends State<DashboardContent> {
     _visitasCompletadas = (completadas.first['total'] as int?) ?? 0;
 
     final hoy = DateTime.now().toIso8601String().substring(0, 10);
+    // Cuenta por `completed_at` (cuándo se completó de verdad), no por
+    // `visit_date_from` (cuándo estaba agendada) — una visita atrasada que
+    // se completa hoy debe contar como actividad de hoy.
     final visitasHoyRows = await db.rawQuery(
-      "SELECT COUNT(*) as total FROM visitas WHERE status = 'COMPLETED' AND substr(visit_date_from, 1, 10) = ?",
+      "SELECT COUNT(*) as total FROM visitas WHERE status = 'COMPLETED' AND substr(completed_at, 1, 10) = ?",
       [hoy],
     );
     _visitasHoy = (visitasHoyRows.first['total'] as int?) ?? 0;
@@ -540,52 +544,67 @@ class _DashboardContentState extends State<DashboardContent> {
             // ─── Actividad de hoy ───
             _buildSectionTitle(Icons.today_rounded, 'Hoy'),
             const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: AppColors.cardColor,
+            Material(
+              color: AppColors.cardColor,
+              borderRadius: BorderRadius.circular(14),
+              child: InkWell(
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: AppColors.dividerColor),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: AppColors.primaryColor.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(12),
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const VisitasPage(initialTabIndex: 1),
                     ),
-                    child: const Icon(
-                      Icons.pin_drop_rounded,
-                      color: AppColors.primaryColor,
-                      size: 26,
-                    ),
+                  );
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: AppColors.dividerColor),
                   ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '$_visitasHoy visita${_visitasHoy == 1 ? '' : 's'} completada${_visitasHoy == 1 ? '' : 's'}',
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.textPrimary,
-                          ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: AppColors.primaryColor.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(12),
                         ),
-                        const SizedBox(height: 3),
-                        const Text(
-                          'Registro del día actual',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: AppColors.textSecondary,
-                          ),
+                        child: const Icon(
+                          Icons.pin_drop_rounded,
+                          color: AppColors.primaryColor,
+                          size: 26,
                         ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '$_visitasHoy visita${_visitasHoy == 1 ? '' : 's'} completada${_visitasHoy == 1 ? '' : 's'}',
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            const Text(
+                              'Registro del día actual',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.chevron_right_rounded, color: Colors.grey[400]),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
 

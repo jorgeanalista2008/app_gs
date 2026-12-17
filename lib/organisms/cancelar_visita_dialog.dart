@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../core/app_colors.dart';
 import '../models/visita_model.dart';
 import '../repositories/visita_repository.dart';
+import '../atoms/photo_capture_widget.dart';
 
 class CancelarVisitaDialog extends StatefulWidget {
   final VisitaModel visita;
@@ -27,16 +28,11 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
   final TextEditingController _motivoController = TextEditingController();
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   bool _isSubmitting = false;
+  String? _errorFotos;
 
-  final List<String> _motivosComunes = [
-    'Cliente ausente',
-    'Local cerrado',
-    'Solicitó reagendar',
-    'Problema de transporte',
-    'Falta de tiempo del cliente',
-    'Sin fondos para compra',
-    'Dirección no localizada',
-  ];
+  String? _codigoSeleccionado;
+  String? _foto1Path;
+  String? _foto2Path;
 
   @override
   void dispose() {
@@ -44,30 +40,42 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
     super.dispose();
   }
 
-  void _seleccionarMotivoRapido(String motivo) {
+  void _seleccionarCategoria(String codigo) {
     setState(() {
-      final actual = _motivoController.text.trim();
-      if (actual.isEmpty) {
-        _motivoController.text = motivo;
-      } else if (!actual.contains(motivo)) {
-        _motivoController.text = '$actual - $motivo';
-      }
-      _motivoController.selection = TextSelection.fromPosition(
-        TextPosition(offset: _motivoController.text.length),
-      );
+      _codigoSeleccionado = _codigoSeleccionado == codigo ? null : codigo;
     });
   }
 
   Future<void> _confirmarCancelacion() async {
-    if (!_formKey.currentState!.validate()) return;
+    final formOk = _formKey.currentState!.validate();
+    final tieneFoto = (_foto1Path != null && _foto1Path!.isNotEmpty) ||
+        (_foto2Path != null && _foto2Path!.isNotEmpty);
 
-    final motivo = _motivoController.text.trim();
+    setState(() {
+      _errorFotos = tieneFoto ? null : 'Debes adjuntar al menos una foto como evidencia';
+    });
+
+    if (_codigoSeleccionado == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Selecciona una categoría del motivo'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+    if (!formOk || !tieneFoto) return;
+
+    final motivoNota = _motivoController.text.trim();
     setState(() => _isSubmitting = true);
 
     try {
       final success = await _visitaRepo.cancelarVisita(
         widget.visita.id,
-        motivo: motivo,
+        motivoCodigo: _codigoSeleccionado!,
+        motivoNota: motivoNota,
+        foto1Path: _foto1Path,
+        foto2Path: _foto2Path,
       );
 
       if (!mounted) return;
@@ -211,7 +219,7 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'Por favor explica por qué no se pudo realizar la visita. Este motivo quedará registrado en el sistema y se sincronizará con el servidor.',
+                        'Selecciona una categoría, explica qué pasó y adjunta al menos una foto como evidencia. Todo quedará registrado y se sincronizará con el servidor.',
                         style: TextStyle(fontSize: 12, color: Colors.amber[900]),
                       ),
                     ),
@@ -221,9 +229,9 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
 
               const SizedBox(height: 16),
 
-              // Motivos rápidos
+              // Categoría del motivo (selección única)
               Text(
-                'Motivos frecuentes:',
+                'Categoría del motivo *',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -234,12 +242,12 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
-                children: _motivosComunes.map((m) {
-                  final isSelected = _motivoController.text.contains(m);
+                children: VisitaModel.motivosCancelacion.entries.map((e) {
+                  final isSelected = _codigoSeleccionado == e.key;
                   return ChoiceChip(
-                    label: Text(m),
+                    label: Text(e.value),
                     selected: isSelected,
-                    onSelected: (_) => _seleccionarMotivoRapido(m),
+                    onSelected: (_) => _seleccionarCategoria(e.key),
                     labelStyle: TextStyle(
                       fontSize: 11,
                       fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
@@ -256,15 +264,15 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
 
               const SizedBox(height: 14),
 
-              // Campo de texto del motivo
+              // Campo de texto del motivo (siempre obligatorio)
               TextFormField(
                 controller: _motivoController,
                 maxLines: 3,
                 maxLength: 500,
                 autofocus: false,
                 decoration: InputDecoration(
-                  labelText: 'Motivo de la cancelación *',
-                  hintText: 'Describe el por qué fue cancelada la visita...',
+                  labelText: 'Explica qué pasó *',
+                  hintText: 'Describe con tus palabras por qué no se pudo realizar...',
                   hintStyle: TextStyle(color: Colors.grey[400], fontSize: 13),
                   alignLabelWithHint: true,
                   border: OutlineInputBorder(
@@ -280,14 +288,69 @@ class _CancelarVisitaDialogState extends State<CancelarVisitaDialog> {
                 ),
                 validator: (val) {
                   if (val == null || val.trim().isEmpty) {
-                    return 'Debes ingresar el motivo de cancelación';
+                    return 'Debes explicar por qué no se pudo realizar la visita';
                   }
                   if (val.trim().length < 4) {
-                    return 'El motivo debe tener al menos 4 caracteres';
+                    return 'La explicación debe tener al menos 4 caracteres';
                   }
                   return null;
                 },
               ),
+
+              const SizedBox(height: 16),
+
+              // Evidencia fotográfica (al menos una obligatoria)
+              Text(
+                'Evidencia fotográfica *',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.grey[700],
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: PhotoCaptureWidget(
+                      label: 'Foto 1',
+                      visitId: widget.visita.id,
+                      onPhotoTaken: (file, _) {
+                        setState(() {
+                          _foto1Path = file?.path;
+                          if (_foto1Path != null || (_foto2Path?.isNotEmpty ?? false)) {
+                            _errorFotos = null;
+                          }
+                        });
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: PhotoCaptureWidget(
+                      label: 'Foto 2 (opcional)',
+                      visitId: widget.visita.id,
+                      onPhotoTaken: (file, _) {
+                        setState(() {
+                          _foto2Path = file?.path;
+                          if (_foto2Path != null || (_foto1Path?.isNotEmpty ?? false)) {
+                            _errorFotos = null;
+                          }
+                        });
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              if (_errorFotos != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    _errorFotos!,
+                    style: const TextStyle(color: Colors.red, fontSize: 12),
+                  ),
+                ),
 
               const SizedBox(height: 16),
 

@@ -3,6 +3,7 @@ import '../models/visita_model.dart';
 import '../services/database_helper.dart';
 import '../services/sync_queue_service.dart';
 import '../services/connectivity_service.dart';
+import '../services/image_upload_service.dart';
 import 'generic_repository.dart';
 
 class VisitaRepository {
@@ -170,6 +171,22 @@ class VisitaRepository {
     return result > 0;
   }
 
+  /// Cuenta visitas canceladas por categoría de motivo, de mayor a menor
+  /// frecuencia. Las filas con `cancel_reason_code` null (canceladas antes
+  /// de esta versión, sin categoría) se agrupan bajo 'SIN_CATEGORIA'.
+  Future<List<MapEntry<String, int>>> contarMotivosCancelacion() async {
+    final result = await _repo.rawQuery(
+      '''SELECT COALESCE(cancel_reason_code, 'SIN_CATEGORIA') AS codigo, COUNT(*) AS total
+         FROM visitas
+         WHERE status = 'CANCELLED'
+         GROUP BY codigo
+         ORDER BY total DESC''',
+    );
+    return result
+        .map((row) => MapEntry(row['codigo'] as String, (row['total'] as int?) ?? 0))
+        .toList();
+  }
+
   /// Elimina visitas completadas
   Future<int> limpiarCompletadas() async {
     return await _repo.delete(
@@ -179,8 +196,19 @@ class VisitaRepository {
     );
   }
 
-  /// Cancela una visita programada, actualizando SQLite y sincronizando con la API
-  Future<bool> cancelarVisita(String id, {required String motivo}) async {
+  /// Cancela una visita programada, actualizando SQLite y sincronizando con la API.
+  ///
+  /// [motivoCodigo] es la categoría elegida (ver [VisitaModel.motivosCancelacion]),
+  /// [motivoNota] es la explicación en texto libre — ambos obligatorios, y al
+  /// menos una foto de evidencia ([foto1Path] o [foto2Path]) es requerida por
+  /// el llamador (se valida en la UI, no aquí, para dar feedback inmediato).
+  Future<bool> cancelarVisita(
+    String id, {
+    required String motivoCodigo,
+    required String motivoNota,
+    String? foto1Path,
+    String? foto2Path,
+  }) async {
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final db = await DatabaseHelper.instance.database;
 
@@ -188,10 +216,12 @@ class VisitaRepository {
     if (rows.isEmpty) return false;
     final visitaRow = rows.first;
 
+    final motivoLabel = VisitaModel.motivosCancelacion[motivoCodigo] ?? motivoCodigo;
     final notaExistente = visitaRow['notes']?.toString().trim() ?? '';
+    final motivoCompleto = '[CANCELADA] $motivoLabel: $motivoNota';
     final nuevaNota = notaExistente.isEmpty
-        ? '[CANCELADA]: $motivo'
-        : '$notaExistente\n[CANCELADA]: $motivo';
+        ? motivoCompleto
+        : '$notaExistente\n$motivoCompleto';
 
     // 1. Actualizar localmente de inmediato
     await db.update(
@@ -199,12 +229,42 @@ class VisitaRepository {
       {
         'status': 'CANCELLED',
         'notes': nuevaNota,
+        'cancel_reason_code': motivoCodigo,
+        'cancel_reason_note': motivoNota,
+        'cancel_photo_1_path': foto1Path,
+        'cancel_photo_2_path': foto2Path,
         'sincronizado': 0,
         'updated_at': nowIso,
       },
       where: 'id = ?',
       whereArgs: [id],
     );
+
+    // Evidencia fotográfica: se sube al servidor genérico de imágenes
+    // (mismo endpoint que fotos de visita/cliente) solo para que quede
+    // respaldada y auditable; no se referencia en el payload de estado
+    // porque ese endpoint no tiene campos para fotos — si falla la subida
+    // (sin conexión, etc.) la foto igual queda accesible localmente.
+    if (foto1Path != null && foto1Path.isNotEmpty) {
+      final photo1Id = await ImageUploadService.instance.subirFoto(
+        localPath: foto1Path,
+        ownerType: 'visit_cancellation',
+        ownerId: id,
+      );
+      if (photo1Id != null) {
+        await db.update('visitas', {'cancel_photo_1_id': photo1Id}, where: 'id = ?', whereArgs: [id]);
+      }
+    }
+    if (foto2Path != null && foto2Path.isNotEmpty) {
+      final photo2Id = await ImageUploadService.instance.subirFoto(
+        localPath: foto2Path,
+        ownerType: 'visit_cancellation',
+        ownerId: id,
+      );
+      if (photo2Id != null) {
+        await db.update('visitas', {'cancel_photo_2_id': photo2Id}, where: 'id = ?', whereArgs: [id]);
+      }
+    }
 
     // 2. Resolver si tiene server_id (directo o mapeado)
     String? serverId = int.tryParse(id) != null ? id : null;

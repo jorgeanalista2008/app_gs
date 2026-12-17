@@ -21,7 +21,7 @@ class DatabaseHelper {
 
     return await openDatabase(
       path,
-      version: 19,
+      version: 23,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -150,12 +150,110 @@ class DatabaseHelper {
             await db.execute('ALTER TABLE ubicaciones ADD COLUMN extra_data TEXT');
           } catch (_) {}
         }
+        // v19→v20: motivo de cancelación estructurado (código + nota obligatoria)
+        // + evidencia fotográfica de por qué no se pudo realizar la visita.
+        if (oldVersion < 20) {
+          for (final col in const [
+            'cancel_reason_code TEXT',
+            'cancel_reason_note TEXT',
+            'cancel_photo_1_path TEXT',
+            'cancel_photo_2_path TEXT',
+            'cancel_photo_1_id INTEGER',
+            'cancel_photo_2_id INTEGER',
+          ]) {
+            try {
+              await db.execute('ALTER TABLE visitas ADD COLUMN $col');
+            } catch (e) {
+              print('Column $col already exists in visitas: $e');
+            }
+          }
+        }
+        // v20→v21: `started_at` — momento en que el vendedor abre la
+        // encuesta (proxy de "llegada" al cliente). Da duración de visita
+        // (started_at → completed_at) para analítica futura.
+        if (oldVersion < 21) {
+          try {
+            await db.execute('ALTER TABLE visitas ADD COLUMN started_at TEXT');
+          } catch (e) {
+            print('Column started_at already exists in visitas: $e');
+          }
+        }
+        // v21→v22: catálogo de productos offline-first (tabla local + sync).
+        if (oldVersion < 22) {
+          await _createProductosTable(db);
+        }
+        // v22→v23: caché local de productos comprados/sugeridos por cliente
+        // (tab "Productos" de Detalle de Cliente).
+        if (oldVersion < 23) {
+          await _createCustomerTopProductsTable(db);
+        }
       },
     );
   }
 
-  Future<void> _createTables(Database db) async {
+  Future<void> _createCustomerTopProductsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS customer_top_products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        articulo TEXT,
+        co_art TEXT,
+        marca TEXT,
+        total_usd REAL,
+        unidades REAL,
+        num_facturas INTEGER,
+        clientes_compran INTEGER,
+        unidades_zona REAL,
+        precio_promedio_usd REAL,
+        raw_json TEXT,
+        last_sync_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_customer_top_products_customer ON customer_top_products(customer_id, kind)',
+    );
+  }
 
+  Future<void> _createProductosTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS productos (
+        co_art TEXT PRIMARY KEY,
+        art_des TEXT NOT NULL,
+        codigoBarras TEXT,
+        ubicacion TEXT,
+        uni_venta TEXT,
+        prec_vta1 REAL,
+        prec_vta2 REAL,
+        prec_vta3 REAL,
+        prec_vta4 REAL,
+        ult_cos_om REAL,
+        ult_cos_un REAL,
+        cos_pro_un REAL,
+        cos_prov REAL,
+        stock_act INTEGER,
+        des_col TEXT,
+        lin_des TEXT,
+        cat_des TEXT,
+        ultima_compra TEXT,
+        proveedor TEXT,
+        ultima_venta TEXT,
+        imagen1 TEXT,
+        imagen2 TEXT,
+        ultima_modificacion TEXT,
+        tipo_imp TEXT,
+        tipo_impuesto_desc TEXT,
+        fecha_sync TEXT
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_productos_descol ON productos(des_col)',
+    );
+  }
+
+  Future<void> _createTables(Database db) async {
+    await _createProductosTable(db);
+    await _createCustomerTopProductsTable(db);
 
       // Tabla de usuarios
   await db.execute('''
@@ -258,7 +356,14 @@ class DatabaseHelper {
         pack_id TEXT,
         pack_name TEXT,
         pack_type TEXT,
-        question_ids TEXT
+        question_ids TEXT,
+        cancel_reason_code TEXT,
+        cancel_reason_note TEXT,
+        cancel_photo_1_path TEXT,
+        cancel_photo_2_path TEXT,
+        cancel_photo_1_id INTEGER,
+        cancel_photo_2_id INTEGER,
+        started_at TEXT
       )
     ''');
 
@@ -815,6 +920,17 @@ class DatabaseHelper {
           'pack_name': visita['pack_name'],
           'pack_type': visita['pack_type'],
           'question_ids': _encodeJson(visita['question_ids']),
+          // El servidor no conoce estas columnas (motivo/evidencia de
+          // cancelación son locales) — si no se preservan desde localRow,
+          // ConflictAlgorithm.replace borra la fila entera y las deja en
+          // NULL en cada sync periódico, perdiendo la evidencia ya subida.
+          'cancel_reason_code': localRow?['cancel_reason_code'],
+          'cancel_reason_note': localRow?['cancel_reason_note'],
+          'cancel_photo_1_path': localRow?['cancel_photo_1_path'],
+          'cancel_photo_2_path': localRow?['cancel_photo_2_path'],
+          'cancel_photo_1_id': localRow?['cancel_photo_1_id'],
+          'cancel_photo_2_id': localRow?['cancel_photo_2_id'],
+          'started_at': localRow?['started_at'],
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
@@ -903,6 +1019,20 @@ class DatabaseHelper {
       },
       where: 'id = ?',
       whereArgs: [id],
+    );
+  }
+
+  /// Registra el momento en que el vendedor abre la encuesta de una visita
+  /// (proxy de "llegada" al cliente). Idempotente: solo escribe si todavía
+  /// es NULL, para no falsear la duración si se reabre la encuesta a medio
+  /// llenar (ej. tras salir y volver a entrar).
+  Future<void> registrarInicioVisita(String visitId) async {
+    final db = await database;
+    await db.update(
+      'visitas',
+      {'started_at': DateTime.now().toIso8601String()},
+      where: 'id = ? AND started_at IS NULL',
+      whereArgs: [visitId],
     );
   }
 

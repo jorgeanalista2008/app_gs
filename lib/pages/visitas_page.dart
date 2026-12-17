@@ -17,11 +17,16 @@ import '../organisms/customer_appointment_contact_sheet.dart';
 import '../organisms/cancelar_visita_dialog.dart';
 
 class VisitasPage extends StatefulWidget {
-  const VisitasPage({super.key});
+  /// Pestaña con la que abre: 0=Programadas, 1=Completadas, 2=Canceladas.
+  final int initialTabIndex;
+
+  const VisitasPage({super.key, this.initialTabIndex = 0});
 
   @override
   State<VisitasPage> createState() => _VisitasPageState();
 }
+
+enum FiltroFechaRapido { ninguno, hoy, semana, mes, personalizado }
 
 class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStateMixin {
   final VisitaRepository _visitaRepo = VisitaRepository();
@@ -38,10 +43,17 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
   bool _isLoading = true;
   String? _error;
 
+  FiltroFechaRapido _filtroFecha = FiltroFechaRapido.ninguno;
+  DateTimeRange? _rangoPersonalizado;
+
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _tabController = TabController(
+      length: 3,
+      vsync: this,
+      initialIndex: widget.initialTabIndex,
+    );
     _tabController.addListener(() {
       if (!_tabController.indexIsChanging) _aplicarFiltro();
     });
@@ -116,16 +128,76 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
     }
   }
 
+  /// Fecha relevante de la visita según el tab activo: la agendada para
+  /// Programadas, la de cierre real para Completadas (igual criterio que ya
+  /// usa el ordenamiento de `_loadVisitas`), y la de cancelación para
+  /// Canceladas (la `visitDateFrom` original pierde sentido tras cancelar).
+  DateTime? _fechaRelevante(VisitaModel v) {
+    final String? raw;
+    switch (_tabController.index) {
+      case 1:
+        raw = (v.completedAt != null && v.completedAt!.isNotEmpty) ? v.completedAt : v.visitDateFrom;
+        break;
+      case 2:
+        raw = (v.updatedAt != null && v.updatedAt!.isNotEmpty) ? v.updatedAt : v.visitDateFrom;
+        break;
+      default:
+        raw = v.visitDateFrom;
+    }
+    return DateTime.tryParse(raw ?? '');
+  }
+
+  bool _pasaFiltroFecha(VisitaModel v) {
+    if (_filtroFecha == FiltroFechaRapido.ninguno) return true;
+    final fecha = _fechaRelevante(v);
+    if (fecha == null) return false;
+    final hoy = DateTime.now();
+    final diaHoy = DateTime(hoy.year, hoy.month, hoy.day);
+
+    switch (_filtroFecha) {
+      case FiltroFechaRapido.hoy:
+        final d = DateTime(fecha.year, fecha.month, fecha.day);
+        return d == diaHoy;
+      case FiltroFechaRapido.semana:
+        final inicioSemana = diaHoy.subtract(Duration(days: diaHoy.weekday - 1));
+        return !fecha.isBefore(inicioSemana) && fecha.isBefore(diaHoy.add(const Duration(days: 1)));
+      case FiltroFechaRapido.mes:
+        return fecha.year == hoy.year && fecha.month == hoy.month;
+      case FiltroFechaRapido.personalizado:
+        if (_rangoPersonalizado == null) return true;
+        final desde = _rangoPersonalizado!.start;
+        final hasta = DateTime(_rangoPersonalizado!.end.year, _rangoPersonalizado!.end.month, _rangoPersonalizado!.end.day, 23, 59, 59);
+        return !fecha.isBefore(desde) && !fecha.isAfter(hasta);
+      case FiltroFechaRapido.ninguno:
+        return true;
+    }
+  }
+
+  Future<void> _elegirRangoPersonalizado() async {
+    final rango = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+      initialDateRange: _rangoPersonalizado,
+    );
+    if (rango != null) {
+      setState(() {
+        _filtroFecha = FiltroFechaRapido.personalizado;
+        _rangoPersonalizado = rango;
+      });
+      _aplicarFiltro();
+    }
+  }
+
   void _aplicarFiltro() {
     final base = _tabController.index == 0
         ? _programadas
         : (_tabController.index == 1 ? _completadas : _canceladas);
     final query = _searchController.text.trim().toLowerCase();
     setState(() {
-      if (query.isEmpty) {
-        _visitasFiltradas = base;
-      } else {
-        _visitasFiltradas = base.where((v) {
+      var lista = base.where(_pasaFiltroFecha).toList();
+      if (query.isNotEmpty) {
+        lista = lista.where((v) {
           return v.customerName.toLowerCase().contains(query) ||
               v.codeClientProfit.toLowerCase().contains(query) ||
               v.taxId.toLowerCase().contains(query) ||
@@ -133,6 +205,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
               v.notes.toLowerCase().contains(query);
         }).toList();
       }
+      _visitasFiltradas = lista;
     });
   }
 
@@ -167,6 +240,13 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
   Future<void> _cancelarVisita(VisitaModel visita) async {
     final result = await CancelarVisitaDialog.show(context, visita);
     if (result == true) {
+      // Sin filtro de fecha activo tras cancelar: si quedara "Mes"/"Semana"
+      // aplicado, la visita recién cancelada podría no verse en el tab
+      // Canceladas por un reloj de dispositivo desincronizado u otro borde.
+      setState(() {
+        _filtroFecha = FiltroFechaRapido.ninguno;
+        _rangoPersonalizado = null;
+      });
       await _loadVisitas();
     }
   }
@@ -353,14 +433,14 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
 
   Widget _buildVisitaCard(VisitaModel visita) {
     return Card(
-      margin: const EdgeInsets.only(bottom: 12),
+      margin: const EdgeInsets.only(bottom: 10),
       elevation: 2,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: InkWell(
         onTap: () => _onVisitaTapped(visita),
         borderRadius: BorderRadius.circular(12),
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -368,12 +448,12 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   CircleAvatar(
-                    radius: 24,
+                    radius: 20,
                     backgroundColor: AppColors.primaryColor.withValues(alpha: 0.1),
                     child: Text(
                       visita.customerName.isNotEmpty ? visita.customerName[0].toUpperCase() : '?',
                       style: const TextStyle(
-                        fontSize: 20,
+                        fontSize: 16,
                         fontWeight: FontWeight.bold,
                         color: AppColors.primaryColor,
                       ),
@@ -438,10 +518,10 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                 ],
               ),
               if (visita.notes.isNotEmpty && !visita.isCancelada) ...[
-                const SizedBox(height: 10),
+                const SizedBox(height: 6),
                 Container(
                   width: double.infinity,
-                  padding: const EdgeInsets.all(10),
+                  padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
                     color: Colors.grey[50],
                     borderRadius: BorderRadius.circular(8),
@@ -456,10 +536,10 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                 ),
               ],
               if (visita.isCancelada) ...[
-                const SizedBox(height: 10),
+                const SizedBox(height: 6),
                 Container(
                   width: double.infinity,
-                  padding: const EdgeInsets.all(10),
+                  padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
                     color: Colors.red.withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(8),
@@ -499,9 +579,9 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                   ),
                 ),
               ],
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               const Divider(height: 1),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Icon(
@@ -534,12 +614,12 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                   _buildStatusBadge(visita),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               InkWell(
                 onTap: () => CustomerAppointmentContactSheet.show(context, visita),
                 borderRadius: BorderRadius.circular(8),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   decoration: BoxDecoration(
                     color: const Color(0xFF25D366).withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(8),
@@ -565,7 +645,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                 ),
               ),
               if (visita.isPendiente) ...[
-                const SizedBox(height: 10),
+                const SizedBox(height: 6),
                 Row(
                   children: [
                     Expanded(
@@ -579,7 +659,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                         style: OutlinedButton.styleFrom(
                           side: BorderSide(color: Colors.red.withValues(alpha: 0.5)),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          padding: const EdgeInsets.symmetric(vertical: 6),
                         ),
                       ),
                     ),
@@ -596,7 +676,7 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.primaryColor,
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          padding: const EdgeInsets.symmetric(vertical: 6),
                           elevation: 0,
                         ),
                       ),
@@ -608,6 +688,25 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildChipFecha(String label, FiltroFechaRapido valor) {
+    final selected = _filtroFecha == valor;
+    return ChoiceChip(
+      label: Text(label, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+      selected: selected,
+      selectedColor: AppColors.primaryColor,
+      backgroundColor: Colors.grey[100],
+      labelStyle: TextStyle(color: selected ? Colors.white : AppColors.textPrimary),
+      showCheckmark: false,
+      onSelected: (_) {
+        setState(() {
+          _filtroFecha = selected ? FiltroFechaRapido.ninguno : valor;
+          if (_filtroFecha != FiltroFechaRapido.personalizado) _rangoPersonalizado = null;
+        });
+        _aplicarFiltro();
+      },
     );
   }
 
@@ -776,6 +875,51 @@ class _VisitasPageState extends State<VisitasPage> with SingleTickerProviderStat
                 icon: Icons.search,
                 onSubmitted: (_) => _aplicarFiltro(),
                 onChanged: (_) => _aplicarFiltro(),
+              ),
+            ),
+            Container(
+              color: Colors.white,
+              padding: const EdgeInsets.only(left: 16, right: 16, bottom: 10),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    _buildChipFecha('Hoy', FiltroFechaRapido.hoy),
+                    const SizedBox(width: 8),
+                    _buildChipFecha('Semana', FiltroFechaRapido.semana),
+                    const SizedBox(width: 8),
+                    _buildChipFecha('Mes', FiltroFechaRapido.mes),
+                    const SizedBox(width: 8),
+                    ActionChip(
+                      avatar: const Icon(Icons.date_range, size: 15, color: AppColors.primaryColor),
+                      label: Text(
+                        _filtroFecha == FiltroFechaRapido.personalizado && _rangoPersonalizado != null
+                            ? '${_rangoPersonalizado!.start.day}/${_rangoPersonalizado!.start.month} - ${_rangoPersonalizado!.end.day}/${_rangoPersonalizado!.end.month}'
+                            : 'Rango…',
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                      backgroundColor: _filtroFecha == FiltroFechaRapido.personalizado
+                          ? AppColors.primaryColor.withValues(alpha: 0.15)
+                          : Colors.grey[100],
+                      onPressed: _elegirRangoPersonalizado,
+                    ),
+                    if (_filtroFecha != FiltroFechaRapido.ninguno) ...[
+                      const SizedBox(width: 8),
+                      ActionChip(
+                        avatar: Icon(Icons.close, size: 14, color: Colors.red[700]),
+                        label: Text('Limpiar', style: TextStyle(fontSize: 12.5, color: Colors.red[700])),
+                        backgroundColor: Colors.red.withValues(alpha: 0.08),
+                        onPressed: () {
+                          setState(() {
+                            _filtroFecha = FiltroFechaRapido.ninguno;
+                            _rangoPersonalizado = null;
+                          });
+                          _aplicarFiltro();
+                        },
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
             if (_searchController.text.isNotEmpty)

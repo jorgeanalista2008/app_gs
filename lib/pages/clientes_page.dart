@@ -101,18 +101,21 @@ class _ClientesPageState extends State<ClientesPage>
     });
 
     try {
-      await _sincronizarDesdeApi();
-
-      final clientes = await _clienteRepo.getClientesLocales();
-      final prospectos = clientes.where((c) => c.isProspect).toList();
+      // 1. Pintar de inmediato lo que ya hay en SQLite — sin esto, offline
+      // la pantalla esperaba primero el chequeo de conectividad de
+      // `_sincronizarDesdeApi` (hasta ~5s: 3 reintentos + sonda HTTP con
+      // timeout de 4s) antes de mostrar datos que ya estaban disponibles
+      // localmente y no necesitaban red para nada.
+      final clientesLocales = await _clienteRepo.getClientesLocales();
       if (mounted) {
         setState(() {
-          _clientes = clientes.where((c) => !c.isProspect).toList();
-          _prospectos = prospectos;
+          _clientes = clientesLocales.where((c) => !c.isProspect).toList();
+          _prospectos = clientesLocales.where((c) => c.isProspect).toList();
           _isLoading = false;
         });
         _aplicarFiltro();
       }
+
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -120,6 +123,24 @@ class _ClientesPageState extends State<ClientesPage>
           _isLoading = false;
         });
       }
+      return;
+    }
+
+    // 2. Sincronizar con la API si hay conexión, y refrescar la lista
+    // cuando termine — ya no bloquea el primer render. Un fallo acá no debe
+    // tapar la lista local ya pintada en el paso 1 con una pantalla de error.
+    try {
+      await _sincronizarDesdeApi();
+      final clientesActualizados = await _clienteRepo.getClientesLocales();
+      if (mounted) {
+        setState(() {
+          _clientes = clientesActualizados.where((c) => !c.isProspect).toList();
+          _prospectos = clientesActualizados.where((c) => c.isProspect).toList();
+        });
+        _aplicarFiltro();
+      }
+    } catch (e) {
+      print('⚠️ [ClientesPage] error refrescando desde API: $e');
     }
   }
 
@@ -1218,7 +1239,9 @@ class _ClientesPageState extends State<ClientesPage>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Nombre completo aprovechando todo el ancho de la tarjeta
+              // Nombre completo sin límite de líneas — un nombre compuesto
+              // largo (común en Venezuela: 2 nombres + 2 apellidos) no debe
+              // truncarse, porque es el único dato que identifica al cliente.
               Text(
                 cliente.name,
                 style: const TextStyle(
@@ -1227,8 +1250,6 @@ class _ClientesPageState extends State<ClientesPage>
                   color: AppColors.textPrimary,
                   height: 1.25,
                 ),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
               ),
               const SizedBox(height: 8),
 

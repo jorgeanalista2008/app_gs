@@ -595,6 +595,56 @@ class SyncService {
     return {'marcadas': marcadas, 'errores': errores};
   }
 
+  /// Sube la evidencia fotográfica de cancelaciones que quedó guardada solo
+  /// localmente (ej. el vendedor canceló sin señal y `subirFoto` falló en el
+  /// momento). Se corre en cada ciclo de sync completa — barato porque solo
+  /// hay trabajo cuando existe `cancel_photo_X_path` sin su `_id` subido.
+  Future<void> _reintentarEvidenciaCancelacion() async {
+    try {
+      final db = await _db.database;
+      final pendientes = await db.query(
+        'visitas',
+        where: "status = 'CANCELLED' AND ("
+            "(cancel_photo_1_path IS NOT NULL AND cancel_photo_1_path != '' AND cancel_photo_1_id IS NULL) OR "
+            "(cancel_photo_2_path IS NOT NULL AND cancel_photo_2_path != '' AND cancel_photo_2_id IS NULL)"
+            ")",
+      );
+
+      for (final row in pendientes) {
+        final visitId = row['id']?.toString();
+        if (visitId == null) continue;
+
+        final foto1Path = row['cancel_photo_1_path']?.toString();
+        if (foto1Path != null && foto1Path.isNotEmpty && row['cancel_photo_1_id'] == null) {
+          final photo1Id = await ImageUploadService.instance.subirFoto(
+            localPath: foto1Path,
+            ownerType: 'visit_cancellation',
+            ownerId: visitId,
+          );
+          if (photo1Id != null) {
+            await db.update('visitas', {'cancel_photo_1_id': photo1Id}, where: 'id = ?', whereArgs: [visitId]);
+            print('✅ [SyncService] evidencia 1 de cancelación $visitId subida (id=$photo1Id)');
+          }
+        }
+
+        final foto2Path = row['cancel_photo_2_path']?.toString();
+        if (foto2Path != null && foto2Path.isNotEmpty && row['cancel_photo_2_id'] == null) {
+          final photo2Id = await ImageUploadService.instance.subirFoto(
+            localPath: foto2Path,
+            ownerType: 'visit_cancellation',
+            ownerId: visitId,
+          );
+          if (photo2Id != null) {
+            await db.update('visitas', {'cancel_photo_2_id': photo2Id}, where: 'id = ?', whereArgs: [visitId]);
+            print('✅ [SyncService] evidencia 2 de cancelación $visitId subida (id=$photo2Id)');
+          }
+        }
+      }
+    } catch (e) {
+      print('❌ [SyncService] Error reintentando evidencia de cancelación: $e');
+    }
+  }
+
   /// Obtiene todas las respuestas para revisión (admin)
   Future<List<Map<String, dynamic>>> getTodasLasRespuestas() async {
     try {
@@ -778,6 +828,11 @@ class SyncService {
       // 2. Subir visitas completadas y respuestas no encoladas
       print('📤 [SyncService] Subiendo visitas completadas...');
       await marcarTodoSincronizado();
+
+      // 2.5. Reintentar evidencia fotográfica de cancelaciones que quedó
+      // pendiente de subir (ej. el vendedor canceló sin señal).
+      print('📤 [SyncService] Reintentando evidencia de cancelaciones pendientes...');
+      await _reintentarEvidenciaCancelacion();
 
       // 3. Descargar datos actualizados (clientes, visitas, preguntas)
       // Re-autentica de nuevo (no reusa `autenticado` de arriba): el JWT del
